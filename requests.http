@@ -1,0 +1,52 @@
+# Try the API from VS Code: install the "REST Client" extension, then click "Send Request".
+@base = http://localhost:3000
+
+### Health check
+GET {{base}}/health
+
+### Register an endpoint (only receives order.created)
+POST {{base}}/v1/endpoints
+Content-Type: application/json
+
+{
+  "url": "https://example.com/webhooks",
+  "description": "My test receiver",
+  "eventTypes": ["order.created"]
+}
+
+### Register a catch-all endpoint (receives every event type)
+POST {{base}}/v1/endpoints
+Content-Type: application/json
+
+{
+  "url": "https://example.com/all-events"
+}
+
+### List endpoints
+GET {{base}}/v1/endpoints
+
+### Send an event (run twice: the 2nd time returns 200 + Idempotent-Replayed: true)
+POST {{base}}/v1/events
+Content-Type: application/json
+Idempotency-Key: order-ord_1001-created
+
+{
+  "eventType": "order.created",
+  "payload": { "orderId": "ord_1001", "total": 499, "currency": "INR" }
+}
+
+### Same key, different body -> 409 Conflict
+POST {{base}}/v1/events
+Content-Type: application/json
+Idempotency-Key: order-ord_1001-created
+
+{
+  "eventType": "order.created",
+  "payload": { "orderId": "ord_9999" }
+}
+
+### List recent events
+GET {{base}}/v1/events?limit=10
+
+### Get one event and its deliveries (paste an id from above)
+GET {{base}}/v1/events/PASTE-EVENT-ID-HERE
