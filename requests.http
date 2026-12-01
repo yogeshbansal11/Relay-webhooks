@@ -3,12 +3,15 @@
 # To see webhooks really arrive: open https://webhook.site, copy "Your unique URL",
 # and use it as the "url" below. Keep `npm run dev:worker` running in a second terminal.
 @base = http://localhost:3000
+# Create a key with:  npm run api-key -- create "my laptop"   and paste it here.
+@apiKey = PASTE-YOUR-API-KEY-HERE
 
 ### Health check
 GET {{base}}/health
 
 ### Register an endpoint (only receives order.created)
 POST {{base}}/v1/endpoints
+Authorization: Bearer {{apiKey}}
 Content-Type: application/json
 
 {
@@ -19,6 +22,7 @@ Content-Type: application/json
 
 ### Register a catch-all endpoint (receives every event type)
 POST {{base}}/v1/endpoints
+Authorization: Bearer {{apiKey}}
 Content-Type: application/json
 
 {
@@ -27,9 +31,11 @@ Content-Type: application/json
 
 ### List endpoints
 GET {{base}}/v1/endpoints
+Authorization: Bearer {{apiKey}}
 
 ### Send an event (run twice: the 2nd time returns 200 + Idempotent-Replayed: true)
 POST {{base}}/v1/events
+Authorization: Bearer {{apiKey}}
 Content-Type: application/json
 Idempotency-Key: order-ord_1001-created
 
@@ -40,6 +46,7 @@ Idempotency-Key: order-ord_1001-created
 
 ### Same key, different body -> 409 Conflict
 POST {{base}}/v1/events
+Authorization: Bearer {{apiKey}}
 Content-Type: application/json
 Idempotency-Key: order-ord_1001-created
 
@@ -50,9 +57,20 @@ Idempotency-Key: order-ord_1001-created
 
 ### List recent events
 GET {{base}}/v1/events?limit=10
+Authorization: Bearer {{apiKey}}
 
 ### Get one event and its deliveries (paste an id from above)
 GET {{base}}/v1/events/PASTE-EVENT-ID-HERE
+Authorization: Bearer {{apiKey}}
 
 ### Get one delivery and every attempt made for it (paste a delivery id from the event above)
 GET {{base}}/v1/deliveries/PASTE-DELIVERY-ID-HERE
+Authorization: Bearer {{apiKey}}
+
+### List dead deliveries (failed too many times)
+GET {{base}}/v1/deliveries?status=dead
+Authorization: Bearer {{apiKey}}
+
+### Replay a delivery (paste a delivery id)
+POST {{base}}/v1/deliveries/PASTE-DELIVERY-ID-HERE/replay
+Authorization: Bearer {{apiKey}}

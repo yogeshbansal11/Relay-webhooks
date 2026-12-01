@@ -1,32 +1,52 @@
 import express from 'express';
 import { pinoHttp } from 'pino-http';
+import { config } from './config';
 import { pool } from './db/pool';
 import { logger } from './logger';
+import { requireApiKey } from './middleware/auth';
 import { errorHandler, notFoundHandler } from './middleware/error-handler';
+import { rateLimit, type RateLimitOptions } from './middleware/rate-limit';
 import { deliveriesRouter } from './modules/deliveries/deliveries.routes';
-import { endpointsRouter } from './modules/endpoints/endpoints.routes';
+import { createEndpointsRouter } from './modules/endpoints/endpoints.routes';
 import { eventsRouter } from './modules/events/events.routes';
+
+export interface AppOptions {
+  rateLimit: RateLimitOptions;
+  /** Allow webhook URLs on localhost / private networks. Only for tests and local experiments. */
+  allowPrivateDestinations: boolean;
+}
+
+const defaultOptions: AppOptions = {
+  rateLimit: { perSecond: config.RATE_LIMIT_PER_SECOND, burst: config.RATE_LIMIT_BURST },
+  allowPrivateDestinations: config.ALLOW_PRIVATE_DESTINATIONS,
+};
 
 /**
  * Builds the Express app WITHOUT starting it.
  * Tests import this and send requests to it directly; src/index.ts is what calls listen().
  */
-export function createApp() {
+export function createApp(overrides: Partial<AppOptions> = {}) {
+  const options = { ...defaultOptions, ...overrides };
   const app = express();
 
   app.disable('x-powered-by');
   app.use(pinoHttp({ logger }));
   app.use(express.json({ limit: '256kb' }));
 
-  // Health check: is the API up, and can it reach the database?
+  // Health check: is the API up, and can it reach the database? Public, no API key needed.
   app.get('/health', async (_req, res) => {
     await pool.query('SELECT 1');
     res.json({ status: 'ok' });
   });
 
-  app.use('/v1/endpoints', endpointsRouter);
-  app.use('/v1/events', eventsRouter);
-  app.use('/v1/deliveries', deliveriesRouter);
+  // Everything under /v1 needs an API key, and is rate limited per key.
+  const v1 = express.Router();
+  v1.use(requireApiKey);
+  v1.use(rateLimit(options.rateLimit));
+  v1.use('/endpoints', createEndpointsRouter({ allowPrivateDestinations: options.allowPrivateDestinations }));
+  v1.use('/events', eventsRouter);
+  v1.use('/deliveries', deliveriesRouter);
+  app.use('/v1', v1);
 
   app.use(notFoundHandler);
   app.use(errorHandler);

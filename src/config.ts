@@ -32,6 +32,20 @@ const envSchema = z.object({
   CIRCUIT_BREAKER_THRESHOLD: z.coerce.number().int().min(1).default(5),
   /** How long a paused endpoint stays paused before we try it again. */
   CIRCUIT_BREAKER_COOLDOWN_MS: z.coerce.number().int().min(0).default(5 * 60 * 1000),
+
+  // Security (week 4)
+  /**
+   * NEVER true in production. Allows webhook URLs on localhost / private networks,
+   * which tests and local experiments need. See src/lib/ssrf.ts.
+   */
+  ALLOW_PRIVATE_DESTINATIONS: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((value) => value === 'true'),
+  /** Each API key may make this many requests per second on average... */
+  RATE_LIMIT_PER_SECOND: z.coerce.number().positive().default(20),
+  /** ...with short bursts of up to this many. */
+  RATE_LIMIT_BURST: z.coerce.number().int().positive().default(100),
 });
 
 const parsed = envSchema.safeParse(process.env);

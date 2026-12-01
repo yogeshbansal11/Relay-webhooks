@@ -5,8 +5,8 @@
 | 1 | Ingestion API: endpoints, events, fan-out, idempotency, tests | ✅ Done |
 | 2 | Delivery worker: Postgres queue (`SKIP LOCKED`), HTTP delivery with timeouts, record every attempt, crash recovery | ✅ Done |
 | 3 | Reliability: exponential backoff + jitter, dead-letter state, manual replay, circuit breaker per endpoint | ✅ Done |
-| 4 | Security: HMAC-SHA256 signatures, API keys, rate limiting, SSRF protection (block private IPs) | ⏳ Next |
-| 5 | React dashboard: endpoints, event log, live delivery status, replay button | |
+| 4 | Security: HMAC-SHA256 signatures, API keys, rate limiting, SSRF protection (block private IPs) | ✅ Done |
+| 5 | React dashboard: endpoints, event log, live delivery status, replay button | ⏳ Next |
 | 6 | Ship it: Dockerfile, GitHub Actions CI, k6 load test with real numbers, deploy, final README | |
 
 ## Week 2 (done)
@@ -25,8 +25,14 @@
 - `POST /v1/deliveries/:id/replay` sends a finished delivery again. `GET /v1/deliveries?status=dead` lists them.
 - Circuit breaker: 5 failures in a row pauses an endpoint for 5 minutes (decision 11).
 
+## Week 4 (done)
+
+- Every delivery is signed: `Relay-Signature: t=...,v1=<HMAC-SHA256>` (decision 13).
+- API keys on every `/v1` route, stored as SHA-256 hashes, managed with `npm run api-key` (decision 14).
+- Token-bucket rate limit per key, `429` + `Retry-After` (decision 15).
+- SSRF protection at registration and at connection time, including DNS rebinding (decision 12).
+
 ## Known limitations (on purpose, for now)
 
 - Single tenant: there is no "account" concept yet. Every endpoint and event is global.
 - Idempotency keys never expire.
-- No authentication on the API until week 4. Don't expose it to the internet before then.

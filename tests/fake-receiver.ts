@@ -6,6 +6,8 @@ export type Behaviour = 'ok' | 'fail' | 'hang' | 'redirect';
 
 export interface ReceivedRequest {
   headers: http.IncomingHttpHeaders;
+  /** Exactly the bytes received, as text. Signatures are computed over this. */
+  rawBody: string;
   body: unknown;
 }
 
@@ -21,7 +23,8 @@ export async function startFakeReceiver() {
     const chunks: Buffer[] = [];
     req.on('data', (chunk: Buffer) => chunks.push(chunk));
     req.on('end', () => {
-      received.push({ headers: req.headers, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+      const rawBody = Buffer.concat(chunks).toString('utf8');
+      received.push({ headers: req.headers, rawBody, body: JSON.parse(rawBody) });
 
       switch (behaviour) {
         case 'ok':

@@ -137,3 +137,56 @@ Total: about 4 hours of trying. Everything is configurable (`DELIVERY_MAX_ATTEMP
 **How it fits:** the claim query simply ignores deliveries whose endpoint has `circuit_open_until` in the future. Paused deliveries keep their place and their retry count. They're not "used up" while the endpoint is paused.
 
 **Cost:** When the pause ends, a whole batch for that endpoint may be tried at once (a textbook breaker lets exactly one "probe" through first). At this scale it's a few wasted requests. The improvement is to claim at most one delivery per endpoint in the "half-open" state.
+
+---
+
+## 12. SSRF protection: never call private addresses
+
+**Decision:** Relay refuses to send to any private, local or reserved IP address: `127.0.0.0/8`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16` (cloud metadata), `::1`, `fc00::/7`, and others (full list in `src/lib/ssrf.ts`). It checks in two places:
+1. **At registration:** URLs like `http://localhost` or `http://10.0.0.5` are rejected with `400 destination_not_allowed`.
+2. **At connection time:** a custom DNS lookup checks the actual IP address we're about to connect to. If any address the hostname resolves to is private, the delivery fails and goes straight to `dead` (retrying can't fix it).
+
+**Why:** Relay makes HTTP requests to URLs that strangers type in. Without this, someone registers `http://169.254.169.254/latest/meta-data/` and Relay fetches our own cloud credentials, or pokes at internal services. Checking only the URL text isn't enough. `evil.com` can resolve to `127.0.0.1`, or change what it resolves to after registration ("DNS rebinding"). That's why check #2 runs on the exact IP we connect to.
+
+**Also:** redirects are never followed (a redirect could point to a private address), and the sender uses `node:http` instead of `fetch` because that's what lets us plug in the DNS check.
+
+**Cost:** For local testing you need `ALLOW_PRIVATE_DESTINATIONS=true`, or a public test URL like webhook.site.
+
+---
+
+## 13. Signed webhooks (HMAC-SHA256)
+
+**Decision:** Every delivery has a `Relay-Signature: t=<unix time>,v1=<hex>` header. `v1` = HMAC-SHA256 of `"<t>.<raw body>"`, keyed with the endpoint's secret (shown once when the endpoint is created). Same scheme as Stripe.
+
+**Why:** A receiver's webhook URL is public. Anyone could POST a fake `order.paid` to it. The signature proves the request came from someone who knows the secret (only Relay) and that the body wasn't changed. The timestamp is part of what's signed, so receivers can reject anything older than 5 minutes. A captured request can't be replayed later.
+
+**Details that matter:**
+- Signed over the **raw bytes**, not re-serialized JSON. Key order or whitespace changes would break the signature otherwise.
+- Compared with `timingSafeEqual`, so an attacker can't learn the right signature byte by byte from response times.
+- Re-signed on every retry, so retries carry a fresh timestamp.
+
+**Cost:** No secret rotation yet. Rotating means a period where both old and new secrets are valid (multiple `v1=` values in the header).
+
+---
+
+## 14. API keys: stored as hashes, cached for 30s
+
+**Decision:** Every `/v1` request needs `Authorization: Bearer rk_...`. Keys are 256 random bits. The database stores only the SHA-256 of each key (plus a short prefix so humans can tell keys apart). Keys are created from the terminal (`npm run api-key -- create "name"`), never over HTTP.
+
+**Why:**
+- **Hash, not the key:** if the database leaks, the keys still can't be used. It's the same idea as passwords.
+- **SHA-256 and not bcrypt:** bcrypt is slow on purpose, to protect *weak* human passwords from guessing. A 256-bit random key can't be guessed anyway, so a fast hash is enough, and it keeps every request fast.
+- **30-second cache:** checking Postgres on every request adds a database round trip to every API call. Valid keys are remembered in memory for 30s. `last_used_at` is written at most once a minute per key.
+- **Same error for unknown and revoked keys:** gives no hints to someone guessing.
+
+**Cost:** A key revoked from another process still works for up to 30 seconds on servers that cached it. Single-tenant: every key sees every endpoint and event (there are no "accounts" yet).
+
+---
+
+## 15. Rate limiting: token bucket per API key
+
+**Decision:** Each key gets a bucket of 100 tokens that refills at 20 per second. Each request costs one token. An empty bucket means `429 Too Many Requests` with a `Retry-After` header. Every response has `RateLimit-Limit` / `RateLimit-Remaining`.
+
+**Why a token bucket:** it allows short bursts (a batch job sending 50 events at once is fine) while capping the long-run average. A simple "600 per minute" counter allows 1,200 requests in 2 seconds around the minute boundary.
+
+**Cost:** Buckets live in the API process's memory. With 3 API servers, a key could make 3× the requests. The fix is a shared store (Redis `INCR`, or a Postgres table) when there's more than one server.

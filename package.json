@@ -12,6 +12,8 @@
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/index.js",
     "dev:worker": "tsx watch src/worker.ts",
+    "api-key": "tsx src/scripts/api-key.ts",
+    "api-key:prod": "node dist/scripts/api-key.js",
     "worker": "node dist/worker.js",
     "migrate": "tsx src/db/migrate.ts",
     "migrate:prod": "node dist/db/migrate.js",

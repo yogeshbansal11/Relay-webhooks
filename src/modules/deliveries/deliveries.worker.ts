@@ -1,5 +1,6 @@
 import { pool, withTransaction } from '../../db/pool';
 import { config } from '../../config';
+import { SIGNATURE_HEADER, signPayload } from '../../lib/signature';
 import { logger } from '../../logger';
 import { claimDueDeliveries, recordAttempt, type ClaimedDelivery } from './deliveries.repository';
 import { decideNextStep, type RetryPolicy } from './deliveries.retry';
@@ -21,6 +22,8 @@ export interface WorkerOptions extends RetryPolicy {
   circuitBreakerThreshold: number;
   /** How long a paused endpoint stays paused. */
   circuitBreakerCooldownMs: number;
+  /** Only for tests and local development. See src/lib/ssrf.ts. */
+  allowPrivateDestinations: boolean;
 }
 
 export const defaultWorkerOptions: WorkerOptions = {
@@ -33,6 +36,7 @@ export const defaultWorkerOptions: WorkerOptions = {
   maxDelayMs: config.RETRY_MAX_DELAY_MS,
   circuitBreakerThreshold: config.CIRCUIT_BREAKER_THRESHOLD,
   circuitBreakerCooldownMs: config.CIRCUIT_BREAKER_COOLDOWN_MS,
+  allowPrivateDestinations: config.ALLOW_PRIVATE_DESTINATIONS,
 };
 
 /** What the receiver gets in the request body. */
@@ -48,22 +52,26 @@ function buildBody(delivery: ClaimedDelivery): string {
 /** Sends one delivery and saves the result. Never throws, so one bad delivery can't stop the others. */
 async function processDelivery(delivery: ClaimedDelivery, options: WorkerOptions): Promise<void> {
   const attemptNumber = delivery.attempt_count + 1;
+  const body = buildBody(delivery);
 
   const result = await sendWebhook(
     {
       url: delivery.endpoint_url,
       headers: {
         'Content-Type': 'application/json',
-        'User-Agent': 'Relay-Webhooks/0.3',
+        'User-Agent': 'Relay-Webhooks/0.4',
+        // Proves the request came from Relay and wasn't changed (see src/lib/signature.ts).
+        // Signed fresh on every attempt, so a retry doesn't carry an old timestamp.
+        [SIGNATURE_HEADER]: signPayload(delivery.endpoint_secret, body),
         // Receivers use the event id to ignore duplicates (we deliver at-least-once, see decision 5).
         'Relay-Event-Id': delivery.event_id,
         'Relay-Event-Type': delivery.event_type,
         'Relay-Delivery-Id': delivery.id,
         'Relay-Attempt': String(attemptNumber),
       },
-      body: buildBody(delivery),
+      body,
     },
-    options.timeoutMs,
+    { timeoutMs: options.timeoutMs, allowPrivateDestinations: options.allowPrivateDestinations },
   );
 
   const next = decideNextStep(result, delivery.consecutive_failures, options);

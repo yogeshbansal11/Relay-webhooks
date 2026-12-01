@@ -4,7 +4,7 @@
 
 This is the problem Stripe, GitHub and Shopify each solve internally for their webhooks. Relay is a standalone, open implementation of it.
 
-> **Status: Week 3 of 6.** Ingestion, idempotency, fan-out, HTTP delivery, retries with backoff, dead deliveries + replay, and a per-endpoint circuit breaker are done and tested. See the [roadmap](docs/roadmap.md).
+> **Status: Week 4 of 6.** Ingestion, idempotency, fan-out, HTTP delivery, retries with backoff, dead deliveries + replay, a per-endpoint circuit breaker, signed webhooks, API keys, rate limiting and SSRF protection are done and tested. See the [roadmap](docs/roadmap.md).
 
 ## Why this exists
 
@@ -47,6 +47,7 @@ npm install
 cp .env.example .env          # Windows PowerShell: copy .env.example .env
 docker compose up -d          # starts Postgres (skip if you use Neon)
 npm run migrate               # creates the tables
+npm run api-key -- create "my laptop"   # prints an API key: copy it
 npm run dev                   # terminal 1: API on http://localhost:3000
 npm run dev:worker            # terminal 2: the delivery worker
 ```
@@ -59,9 +60,11 @@ Then open [`requests.http`](requests.http) in VS Code (with the REST Client exte
 
 ## API (v1)
 
+Every `/v1` request needs an API key: `Authorization: Bearer rk_...`. Create one with `npm run api-key -- create "name"` (also `list` and `revoke <id>`). Each key is rate limited (100-request burst, 20/s sustained). Over the limit you get `429` with `Retry-After`.
+
 | Method | Path | What it does |
 |---|---|---|
-| `GET` | `/health` | API + database health check |
+| `GET` | `/health` | API + database health check (no key needed) |
 | `POST` | `/v1/endpoints` | Register a URL to receive events. Returns its signing secret **once**. |
 | `GET` | `/v1/endpoints` | List endpoints |
 | `GET` | `/v1/endpoints/:id` | Get one endpoint |
@@ -95,11 +98,30 @@ Relay-Event-Id: 5f0c...        # use this to ignore duplicates
 Relay-Event-Type: order.created
 Relay-Delivery-Id: 9a1b...
 Relay-Attempt: 1
+Relay-Signature: t=1764590400,v1=5257a869e7ec...   # HMAC-SHA256, see below
 
 { "id": "5f0c...", "type": "order.created", "createdAt": "2026-12-01T10:00:00.000Z", "data": { "orderId": "ord_1001" } }
 ```
 
 Any `2xx` response counts as success. Anything else (or no answer within 10s) is a failure, and is retried later: 30s, 1m, 2m, 4m... (with jitter), up to 10 attempts.
+
+### Verifying a webhook (for receivers)
+
+Your webhook URL is public, so check every request really came from Relay. Use the `secret` you got when you registered the endpoint:
+
+```ts
+import { createHmac, timingSafeEqual } from 'node:crypto';
+
+function isFromRelay(secret: string, header: string, rawBody: string): boolean {
+  const { t, v1 } = Object.fromEntries(header.split(',').map((p) => p.split('=')));
+  if (Math.abs(Date.now() / 1000 - Number(t)) > 300) return false; // older than 5 min: reject
+  const expected = createHmac('sha256', secret).update(`${t}.${rawBody}`).digest();
+  const received = Buffer.from(v1 ?? '', 'hex');
+  return received.length === expected.length && timingSafeEqual(expected, received);
+}
+```
+
+Use the **raw** request body, not re-serialized JSON. Relay also refuses to deliver to private or local addresses (`localhost`, `10.x`, `169.254.169.254`...) to prevent SSRF.
 
 ### Delivery lifecycle
 
