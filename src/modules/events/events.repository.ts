@@ -1,4 +1,5 @@
 import type { Queryable } from '../../db/pool';
+import type { DeliveryRow } from '../deliveries/deliveries.repository';
 
 export interface EventRow {
   id: string;
@@ -6,19 +7,6 @@ export interface EventRow {
   payload: Record<string, unknown>;
   idempotency_key: string | null;
   payload_hash: string;
-  created_at: Date;
-}
-
-export interface DeliveryRow {
-  id: string;
-  event_id: string;
-  endpoint_id: string;
-  status: 'pending' | 'in_progress' | 'succeeded' | 'failed' | 'dead';
-  attempt_count: number;
-  next_attempt_at: Date;
-  last_attempt_at: Date | null;
-  last_status_code: number | null;
-  last_error: string | null;
   created_at: Date;
 }
 

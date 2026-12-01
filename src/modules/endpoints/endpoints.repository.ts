@@ -9,6 +9,8 @@ export interface EndpointRow {
   event_types: string[];
   secret: string;
   is_active: boolean;
+  consecutive_failures: number;
+  circuit_open_until: Date | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -20,6 +22,11 @@ export interface EndpointDto {
   description: string | null;
   eventTypes: string[];
   isActive: boolean;
+  /** Failed deliveries in a row. Reset by any success. */
+  consecutiveFailures: number;
+  /** 'open' = paused by the circuit breaker after too many failures in a row. */
+  circuitState: 'closed' | 'open';
+  circuitOpenUntil: string | null;
   createdAt: string;
 }
 
@@ -30,6 +37,10 @@ export function toEndpointDto(row: EndpointRow): EndpointDto {
     description: row.description,
     eventTypes: row.event_types,
     isActive: row.is_active,
+    consecutiveFailures: row.consecutive_failures,
+    circuitState:
+      row.circuit_open_until && row.circuit_open_until.getTime() > Date.now() ? 'open' : 'closed',
+    circuitOpenUntil: row.circuit_open_until?.toISOString() ?? null,
     createdAt: row.created_at.toISOString(),
   };
 }

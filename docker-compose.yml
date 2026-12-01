@@ -1,4 +1,4 @@
-# Local infrastructure for development. Run: docker compose up -d
+# Local Postgres for development (optional: Neon works too). Run: docker compose up -d
 services:
   postgres:
     image: postgres:16-alpine
@@ -18,13 +18,6 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
-
-  # Not used yet: the delivery queue (BullMQ) arrives in week 2.
-  redis:
-    image: redis:7-alpine
-    container_name: relay-redis
-    ports:
-      - '6379:6379'
 
 volumes:
   relay-pgdata:

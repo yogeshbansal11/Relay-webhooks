@@ -2,11 +2,11 @@ import { Router } from 'express';
 import { pool } from '../../db/pool';
 import { NotFoundError } from '../../lib/errors';
 import { parse, parseId } from '../../lib/validate';
+import { toDeliveryDto } from '../deliveries/deliveries.routes';
 import {
   findEventById,
   listDeliveriesForEvent,
   listRecentEvents,
-  type DeliveryRow,
   type EventRow,
 } from './events.repository';
 import { createEventSchema, idempotencyKeySchema, listEventsQuerySchema } from './events.schema';
@@ -20,19 +20,6 @@ function toEventDto(row: EventRow) {
     eventType: row.event_type,
     payload: row.payload,
     createdAt: row.created_at.toISOString(),
-  };
-}
-
-function toDeliveryDto(row: DeliveryRow) {
-  return {
-    id: row.id,
-    endpointId: row.endpoint_id,
-    status: row.status,
-    attemptCount: row.attempt_count,
-    nextAttemptAt: row.next_attempt_at.toISOString(),
-    lastAttemptAt: row.last_attempt_at?.toISOString() ?? null,
-    lastStatusCode: row.last_status_code,
-    lastError: row.last_error,
   };
 }
 

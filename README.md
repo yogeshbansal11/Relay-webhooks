@@ -4,7 +4,7 @@
 
 This is the problem Stripe, GitHub and Shopify each solve internally for their webhooks. Relay is a standalone, open implementation of it.
 
-> **Status: Week 1 of 6.** Event ingestion, idempotency and fan-out are done and tested. Actual HTTP delivery (the worker) lands in week 2. See the [roadmap](docs/roadmap.md).
+> **Status: Week 3 of 6.** Ingestion, idempotency, fan-out, HTTP delivery, retries with backoff, dead deliveries + replay, and a per-endpoint circuit breaker are done and tested. See the [roadmap](docs/roadmap.md).
 
 ## Why this exists
 
@@ -21,19 +21,20 @@ Sending a webhook looks like one `fetch()` call. In production it isn't:
 ```mermaid
 flowchart LR
     C[Client app] -- "POST /v1/events<br/>Idempotency-Key" --> API[Relay API<br/>Express + TypeScript]
-    API -- "1 transaction:<br/>event + deliveries" --> PG[(PostgreSQL)]
-    W[Delivery worker<br/>week 2] -. "picks due deliveries" .-> PG
-    W -. "jobs" .- R[(Redis / BullMQ)]
-    W -. "signed HTTP POST" .-> E1[Subscriber A]
-    W -. "signed HTTP POST" .-> E2[Subscriber B]
+    API -- "1 transaction:<br/>event + deliveries" --> PG[(PostgreSQL<br/>data + queue)]
+    W[Delivery worker] -- "claims due deliveries<br/>FOR UPDATE SKIP LOCKED" --> PG
+    W -- "HTTP POST" --> E1[Subscriber A]
+    W -- "HTTP POST" --> E2[Subscriber B]
 ```
 
-Solid lines are built. Dotted lines are coming next.
+Postgres is the only piece of infrastructure: it stores everything and is also the worker's queue (see [decision 1](docs/decisions.md)).
 
 **The flow:**
 1. A client sends `POST /v1/events`, optionally with an `Idempotency-Key` header.
 2. In **one transaction**, Relay saves the event and creates one `pending` delivery row for each active endpoint subscribed to that event type (fan-out).
-3. (Week 2) A worker picks up due deliveries, sends them, and records each attempt, retrying failures with exponential backoff.
+3. A separate worker process claims due deliveries, `POST`s each one to its endpoint (10s timeout), and records every attempt. If a worker crashes mid-send, its lease runs out and another worker picks the delivery up.
+4. A failed delivery is retried later with exponential backoff and jitter. After 10 failures in a row it is `dead`, and can be replayed by hand.
+5. If an endpoint fails 5 times in a row, it is paused for 5 minutes (circuit breaker), so it can't slow down everyone else.
 
 The design decisions and their tradeoffs are in [docs/decisions.md](docs/decisions.md).
 
@@ -44,9 +45,10 @@ The design decisions and their tradeoffs are in [docs/decisions.md](docs/decisio
 ```bash
 npm install
 cp .env.example .env          # Windows PowerShell: copy .env.example .env
-docker compose up -d          # starts Postgres (and Redis for week 2)
+docker compose up -d          # starts Postgres (skip if you use Neon)
 npm run migrate               # creates the tables
-npm run dev                   # API on http://localhost:3000
+npm run dev                   # terminal 1: API on http://localhost:3000
+npm run dev:worker            # terminal 2: the delivery worker
 ```
 
 Check it's alive: open http://localhost:3000/health and you should see `{"status":"ok"}`.
@@ -66,6 +68,9 @@ Then open [`requests.http`](requests.http) in VS Code (with the REST Client exte
 | `POST` | `/v1/events` | Accept an event and fan it out. Supports `Idempotency-Key`. |
 | `GET` | `/v1/events?limit=20` | Recent events, newest first |
 | `GET` | `/v1/events/:id` | One event plus the status of each delivery |
+| `GET` | `/v1/deliveries?status=dead` | Deliveries, most recently changed first (filter by `status`, `endpointId`) |
+| `GET` | `/v1/deliveries/:id` | One delivery plus every HTTP attempt (status, duration, error) |
+| `POST` | `/v1/deliveries/:id/replay` | Send a finished delivery again, with a fresh set of retries |
 
 ### Idempotency
 
@@ -81,6 +86,35 @@ Send an `Idempotency-Key` header with `POST /v1/events`:
 
 It holds under concurrency: a test fires 10 identical requests at once and checks that exactly one event and one set of deliveries are created.
 
+### What a subscriber receives
+
+```http
+POST /your/webhook/url
+Content-Type: application/json
+Relay-Event-Id: 5f0c...        # use this to ignore duplicates
+Relay-Event-Type: order.created
+Relay-Delivery-Id: 9a1b...
+Relay-Attempt: 1
+
+{ "id": "5f0c...", "type": "order.created", "createdAt": "2026-12-01T10:00:00.000Z", "data": { "orderId": "ord_1001" } }
+```
+
+Any `2xx` response counts as success. Anything else (or no answer within 10s) is a failure, and is retried later: 30s, 1m, 2m, 4m... (with jitter), up to 10 attempts.
+
+### Delivery lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: event received
+    pending --> in_progress: worker claims it
+    in_progress --> succeeded: 2xx
+    in_progress --> failed: error, retries left
+    failed --> in_progress: retry time reached
+    in_progress --> dead: 10th failure in a row
+    dead --> pending: manual replay
+    succeeded --> pending: manual replay
+```
+
 ### Errors
 
 Every error has the same shape:
@@ -95,7 +129,7 @@ Every error has the same shape:
 npm test
 ```
 
-These are integration tests against a real Postgres test database (`TEST_DATABASE_URL`), not mocks. They cover fan-out rules, validation, idempotency (including the 10-concurrent-requests race) and error handling. As a safety check, the tests refuse to run if the database name doesn't contain `test`.
+These are integration tests against a real Postgres test database (`TEST_DATABASE_URL`), not mocks. They cover fan-out rules, validation, idempotency (including the 10-concurrent-requests race) and error handling. The worker tests send real HTTP requests to a local fake receiver that can succeed, fail, redirect or hang, and check that two workers running at once never send the same delivery twice. As a safety check, the tests refuse to run if the database name doesn't contain `test`.
 
 ## Project structure
 
@@ -104,6 +138,7 @@ relay/
 ├── migrations/              # SQL migrations, applied in file-name order
 ├── src/
 │   ├── index.ts             # starts the HTTP server + graceful shutdown
+│   ├── worker.ts            # starts the delivery worker + graceful shutdown
 │   ├── app.ts               # builds the Express app (tests use this directly)
 │   ├── config.ts            # env vars, validated at startup with zod
 │   ├── logger.ts            # structured JSON logs (pino)
@@ -114,10 +149,11 @@ relay/
 │   ├── middleware/          # 404 + central error handler
 │   └── modules/
 │       ├── endpoints/       # schema → repository → routes
-│       └── events/          # schema → repository → service → routes
+│       ├── events/          # schema → repository → service → routes
+│       └── deliveries/      # repository → sender (HTTP) → worker (loop) → routes
 ├── tests/                   # vitest + supertest integration tests
 ├── docs/                    # design decisions + roadmap
-├── docker-compose.yml       # Postgres + Redis for local dev
+├── docker-compose.yml       # local Postgres (optional)
 └── requests.http            # clickable API examples
 ```
 
@@ -128,6 +164,7 @@ Each module follows the same layers: **schema** (validates input) → **reposito
 | Command | What it does |
 |---|---|
 | `npm run dev` | Start the API with auto-reload |
+| `npm run dev:worker` | Start the delivery worker with auto-reload |
 | `npm run migrate` | Apply pending database migrations |
 | `npm test` | Run all tests |
 | `npm run typecheck` | Type-check without building |
@@ -135,4 +172,4 @@ Each module follows the same layers: **schema** (validates input) → **reposito
 
 ## Tech
 
-TypeScript · Node.js 22 · Express 5 · PostgreSQL 16 · zod · pino · Vitest + Supertest · Docker Compose. Coming next: Redis + BullMQ, React dashboard, GitHub Actions, k6 load tests.
+TypeScript · Node.js 22 · Express 5 · PostgreSQL 16 (also the job queue) · zod · pino · Vitest + Supertest · Docker Compose. Coming next: React dashboard, GitHub Actions, k6 load tests.

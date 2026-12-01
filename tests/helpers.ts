@@ -6,7 +6,7 @@ export const app = createApp();
 
 /** Empties every table so each test starts from a clean database. */
 export async function resetDatabase(): Promise<void> {
-  await pool.query('TRUNCATE deliveries, events, endpoints RESTART IDENTITY CASCADE');
+  await pool.query('TRUNCATE delivery_attempts, deliveries, events, endpoints RESTART IDENTITY CASCADE');
 }
 
 export async function createEndpoint(body: { url: string; eventTypes?: string[] }) {

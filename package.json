@@ -2,7 +2,7 @@
   "name": "relay",
   "version": "0.1.0",
   "private": true,
-  "description": "Reliable webhook delivery service: accepts events, fans them out to subscribed endpoints, and (from week 2) delivers them with retries.",
+  "description": "Reliable webhook delivery service: accepts events, fans them out to subscribed endpoints, and delivers them to each subscriber over HTTP.",
   "license": "MIT",
   "engines": {
     "node": ">=22"
@@ -11,6 +11,8 @@
     "dev": "tsx watch src/index.ts",
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/index.js",
+    "dev:worker": "tsx watch src/worker.ts",
+    "worker": "node dist/worker.js",
     "migrate": "tsx src/db/migrate.ts",
     "migrate:prod": "node dist/db/migrate.js",
     "test": "vitest run",

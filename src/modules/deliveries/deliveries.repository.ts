@@ -1,0 +1,241 @@
+import type { Queryable } from '../../db/pool';
+import type { NextStep } from './deliveries.retry';
+
+export const DELIVERY_STATUSES = ['pending', 'in_progress', 'succeeded', 'failed', 'dead'] as const;
+export type DeliveryStatus = (typeof DELIVERY_STATUSES)[number];
+
+export interface DeliveryRow {
+  id: string;
+  event_id: string;
+  endpoint_id: string;
+  status: DeliveryStatus;
+  attempt_count: number;
+  consecutive_failures: number;
+  next_attempt_at: Date;
+  last_attempt_at: Date | null;
+  last_status_code: number | null;
+  last_error: string | null;
+  locked_until: Date | null;
+  created_at: Date;
+  updated_at: Date;
+}
+
+export interface DeliveryAttemptRow {
+  id: string;
+  delivery_id: string;
+  attempt_number: number;
+  succeeded: boolean;
+  status_code: number | null;
+  duration_ms: number;
+  error: string | null;
+  response_body: string | null;
+  created_at: Date;
+}
+
+/** Everything the worker needs to send one delivery, loaded in a single query. */
+export interface ClaimedDelivery {
+  id: string;
+  endpoint_id: string;
+  /** All attempts made BEFORE this one (used to number attempts). */
+  attempt_count: number;
+  /** Failed attempts in a row BEFORE this one (used to decide when to give up). */
+  consecutive_failures: number;
+  event_id: string;
+  event_type: string;
+  payload: Record<string, unknown>;
+  event_created_at: Date;
+  endpoint_url: string;
+  endpoint_secret: string;
+}
+
+/**
+ * Claims up to `limit` deliveries that are ready to send, and marks them 'in_progress'.
+ *
+ * A delivery is ready when:
+ *   - it is 'pending' (new) or 'failed' (waiting for a retry) and its next_attempt_at has passed, or
+ *   - it is 'in_progress' but its lease ran out (the worker that claimed it probably crashed),
+ * AND its endpoint is active and not paused by the circuit breaker.
+ *
+ * FOR UPDATE SKIP LOCKED is what makes this safe with many workers: if another worker is
+ * claiming a row at this moment, we skip it instead of waiting, so no row is claimed twice.
+ */
+export async function claimDueDeliveries(
+  db: Queryable,
+  limit: number,
+  leaseMs: number,
+): Promise<ClaimedDelivery[]> {
+  const { rows } = await db.query<ClaimedDelivery>(
+    `WITH due AS (
+       SELECT d.id
+       FROM deliveries d
+       JOIN endpoints ep ON ep.id = d.endpoint_id
+       WHERE ((d.status IN ('pending', 'failed') AND d.next_attempt_at <= now())
+              OR (d.status = 'in_progress' AND d.locked_until < now()))
+         AND ep.is_active
+         AND (ep.circuit_open_until IS NULL OR ep.circuit_open_until <= now())
+       ORDER BY d.next_attempt_at
+       LIMIT $1
+       FOR UPDATE OF d SKIP LOCKED
+     ),
+     claimed AS (
+       UPDATE deliveries d
+       SET status = 'in_progress',
+           locked_until = now() + $2 * interval '1 millisecond',
+           updated_at = now()
+       FROM due
+       WHERE d.id = due.id
+       RETURNING d.id, d.endpoint_id, d.attempt_count, d.consecutive_failures, d.event_id
+     )
+     SELECT c.id,
+            c.endpoint_id,
+            c.attempt_count,
+            c.consecutive_failures,
+            ev.id         AS event_id,
+            ev.event_type,
+            ev.payload,
+            ev.created_at AS event_created_at,
+            ep.url        AS endpoint_url,
+            ep.secret     AS endpoint_secret
+     FROM claimed c
+     JOIN events ev    ON ev.id = c.event_id
+     JOIN endpoints ep ON ep.id = c.endpoint_id`,
+    [limit, leaseMs],
+  );
+  return rows;
+}
+
+export interface AttemptResult {
+  succeeded: boolean;
+  statusCode: number | null;
+  durationMs: number;
+  error: string | null;
+  responseBody: string | null;
+  /** true = retrying can't help (e.g. the URL points at a blocked address). Goes straight to 'dead'. */
+  permanent?: boolean;
+}
+
+export interface RecordAttemptInput {
+  deliveryId: string;
+  endpointId: string;
+  result: AttemptResult;
+  next: NextStep;
+  circuitBreaker: { threshold: number; cooldownMs: number };
+}
+
+/**
+ * Saves the result of one HTTP attempt and updates the delivery and its endpoint to match.
+ * Run this inside a transaction so they never disagree.
+ */
+export async function recordAttempt(db: Queryable, input: RecordAttemptInput): Promise<void> {
+  const { deliveryId, endpointId, result, next } = input;
+  const retryInMs = next.status === 'failed' ? next.retryInMs : null;
+
+  // Update the delivery first: this locks its row, so two attempts can't get the same number.
+  const { rows } = await db.query<{ attempt_count: number }>(
+    `UPDATE deliveries
+     SET status = $2,
+         attempt_count = attempt_count + 1,
+         consecutive_failures = CASE WHEN $2 = 'succeeded' THEN 0 ELSE consecutive_failures + 1 END,
+         next_attempt_at = CASE WHEN $5::bigint IS NULL THEN next_attempt_at
+                                ELSE now() + $5::bigint * interval '1 millisecond' END,
+         last_attempt_at = now(),
+         last_status_code = $3,
+         last_error = $4,
+         locked_until = NULL,
+         updated_at = now()
+     WHERE id = $1
+     RETURNING attempt_count`,
+    [deliveryId, next.status, result.statusCode, result.error, retryInMs],
+  );
+  const attemptNumber = rows[0]?.attempt_count;
+  if (attemptNumber === undefined) return; // The delivery was deleted (e.g. its endpoint was removed).
+
+  await db.query(
+    `INSERT INTO delivery_attempts
+       (delivery_id, attempt_number, succeeded, status_code, duration_ms, error, response_body)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [
+      deliveryId,
+      attemptNumber,
+      result.succeeded,
+      result.statusCode,
+      result.durationMs,
+      result.error,
+      result.responseBody,
+    ],
+  );
+
+  if (result.succeeded) {
+    // A success closes the circuit. The WHERE skips the write when there's nothing to reset,
+    // so a busy, healthy endpoint isn't rewritten on every delivery.
+    await db.query(
+      `UPDATE endpoints SET consecutive_failures = 0, circuit_open_until = NULL
+       WHERE id = $1 AND (consecutive_failures <> 0 OR circuit_open_until IS NOT NULL)`,
+      [endpointId],
+    );
+  } else {
+    // Count the failure. Reaching the threshold opens the circuit (pauses the endpoint) for a while.
+    // A failure while already over the threshold re-opens it, so after the pause ends
+    // the endpoint is paused again until a delivery succeeds.
+    await db.query(
+      `UPDATE endpoints
+       SET consecutive_failures = consecutive_failures + 1,
+           circuit_open_until = CASE WHEN consecutive_failures + 1 >= $2
+                                     THEN now() + $3::bigint * interval '1 millisecond'
+                                     ELSE circuit_open_until END
+       WHERE id = $1`,
+      [endpointId, input.circuitBreaker.threshold, input.circuitBreaker.cooldownMs],
+    );
+  }
+}
+
+export async function findDeliveryById(db: Queryable, id: string): Promise<DeliveryRow | null> {
+  const { rows } = await db.query<DeliveryRow>('SELECT * FROM deliveries WHERE id = $1', [id]);
+  return rows[0] ?? null;
+}
+
+export async function listAttemptsForDelivery(
+  db: Queryable,
+  deliveryId: string,
+): Promise<DeliveryAttemptRow[]> {
+  const { rows } = await db.query<DeliveryAttemptRow>(
+    'SELECT * FROM delivery_attempts WHERE delivery_id = $1 ORDER BY attempt_number',
+    [deliveryId],
+  );
+  return rows;
+}
+
+export interface DeliveryListFilter {
+  status?: DeliveryStatus;
+  endpointId?: string;
+  limit: number;
+}
+
+/** Most recently changed deliveries first. Each filter is optional. */
+export async function listDeliveries(db: Queryable, filter: DeliveryListFilter): Promise<DeliveryRow[]> {
+  const { rows } = await db.query<DeliveryRow>(
+    `SELECT * FROM deliveries
+     WHERE ($1::text IS NULL OR status = $1)
+       AND ($2::uuid IS NULL OR endpoint_id = $2)
+     ORDER BY updated_at DESC
+     LIMIT $3`,
+    [filter.status ?? null, filter.endpointId ?? null, filter.limit],
+  );
+  return rows;
+}
+
+/**
+ * Manual replay: puts a finished delivery back in the queue to be sent right away,
+ * with a fresh set of retries. Returns null if the delivery is not finished
+ * (it's still waiting or being sent, so replaying would send it twice).
+ */
+export async function replayDelivery(db: Queryable, id: string): Promise<DeliveryRow | null> {
+  const { rows } = await db.query<DeliveryRow>(
+    `UPDATE deliveries
+     SET status = 'pending', next_attempt_at = now(), consecutive_failures = 0, updated_at = now()
+     WHERE id = $1 AND status IN ('succeeded', 'failed', 'dead')
+     RETURNING *`,
+    [id],
+  );
+  return rows[0] ?? null;
+}

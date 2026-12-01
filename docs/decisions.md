@@ -4,13 +4,21 @@ Each entry covers what was chosen, why, and what it costs. Interviewers will ask
 
 ---
 
-## 1. Postgres is the source of truth. Redis (from week 2) is only the queue.
+## 1. Postgres is both the source of truth AND the queue (no Redis)
 
-**Decision:** Every event and every delivery attempt is stored in Postgres. Redis/BullMQ will only schedule *when* to work on a delivery.
+**Decision:** Every event, delivery and attempt is stored in Postgres, and the worker also uses the `deliveries` table as its queue. It claims due rows with `SELECT ... FOR UPDATE SKIP LOCKED`. There is no Redis.
 
-**Why:** If Redis loses data (restart, eviction), we can rebuild the queue from the `deliveries` table, where every row with status `pending`/`failed` and a past `next_attempt_at` is due. Losing the queue loses no events.
+**Why:**
+- **One system, not two.** The queue can never disagree with the database, because it *is* the database. With Redis, a crash between "save to Postgres" and "push to Redis" leaves a delivery that's saved but never queued, so you need extra recovery code for that.
+- **`SKIP LOCKED` makes it safe with many workers.** Each worker locks the rows it claims, and the other workers skip locked rows instead of waiting. No row is claimed twice. A test runs two workers at once over 20 deliveries and checks that each is sent exactly once.
+- **Retries are free later.** A retry is just "set `next_attempt_at` to the future". The worker already only picks rows whose time has come (week 3).
+- It's a well-known pattern: Postgres-based job queues such as graphile-worker, pg-boss and Oban (Elixir) work this way.
 
-**Cost:** Two systems to run instead of one. A Postgres-only queue (`SELECT ... FOR UPDATE SKIP LOCKED`) would also work at this scale, and is a fair alternative to discuss.
+**Cost:**
+- The worker polls: when idle, it asks Postgres "anything due?" once a second. That's cheap, but it keeps a serverless database like Neon awake while the worker runs. `LISTEN/NOTIFY` could wake it instantly instead of polling. That's an easy later improvement.
+- At very high volume (thousands of deliveries per second), a dedicated queue like Redis or Kafka takes that load off the main database. Relay is nowhere near that, and the claim logic sits in one function (`claimDueDeliveries`), so swapping it later is contained.
+
+**History:** the first plan was Redis + BullMQ. It was dropped in week 2 because it added a second service to run (no Docker on the dev machine) for no gain at this scale.
 
 ---
 
@@ -46,7 +54,7 @@ Each entry covers what was chosen, why, and what it costs. Interviewers will ask
 
 ---
 
-## 5. At-least-once delivery (from week 2)
+## 5. At-least-once delivery
 
 **Decision:** Relay guarantees each delivery is attempted until it succeeds or is marked `dead`. It does **not** guarantee exactly-once.
 
@@ -60,3 +68,72 @@ Each entry covers what was chosen, why, and what it costs. Interviewers will ask
 - **Malformed ids return 404, not 500.** `GET /v1/events/abc` can never match a row, so we never let Postgres throw an "invalid uuid" error.
 - **Config is validated at startup.** A missing `DATABASE_URL` stops the server immediately with a clear message instead of failing on the first request.
 - **One error shape everywhere.** Clients can always read `error.code`.
+
+---
+
+## 7. A claimed delivery has a lease, so a crashed worker can't lose it
+
+**Decision:** When the worker claims a delivery, it sets `status = 'in_progress'` and `locked_until = now + lease` (timeout + 50s, so 60s by default). If a delivery is still `in_progress` after its lease runs out, any worker can claim it again.
+
+**Why:** A worker can die at any moment (deploy, crash, power cut). Without a lease, a delivery it had claimed would stay `in_progress` forever and never be sent. With one, it's picked up again automatically. No separate "recovery job" is needed, because recovery is part of the normal claim query. Tests cover both sides: an expired lease is reclaimed, and a live one is left alone.
+
+**Cost:** If a worker is merely *slow* (not dead) for longer than the lease, a second worker may send the same delivery again. That's why the lease is much longer than the HTTP timeout. A rare duplicate is acceptable, because we promise at-least-once (decision 5) and receivers deduplicate using `Relay-Event-Id`.
+
+---
+
+## 8. The worker is a separate process from the API
+
+**Decision:** `npm run dev` runs the API. `npm run dev:worker` runs the worker. They only talk through the database.
+
+**Why:** Sending webhooks is slow and unpredictable (receivers time out). Keeping that away from the API means a flood of slow receivers can never make `POST /v1/events` slow. Each side can also be scaled on its own: 1 API and 5 workers, for example.
+
+**Cost:** Two processes to run and deploy instead of one.
+
+---
+
+## 9. How one HTTP attempt behaves
+
+- **10-second timeout** (`DELIVERY_TIMEOUT_MS`). A receiver that never answers can't hold a worker forever. The time limit covers the whole response, not just connecting.
+- **Only 2xx counts as success.** 3xx, 4xx and 5xx are all failures.
+- **Redirects are not followed.** A 3xx is recorded as a failure (Stripe does the same). Following redirects would let a receiver point us at any address, including internal ones (week 4: SSRF protection).
+- **Every attempt is a row** in `delivery_attempts`: status code, duration, error, and the first 1 KB of the response body. "What happened to my webhook?" always has an answer.
+- **Every failure is retried** (see decision 10), including 4xx. A receiver returning 404 is often a deploy in progress, not a permanent answer. Only failures that retrying can't fix (like a blocked address, decision 12) go straight to `dead`.
+
+---
+
+## 10. Retries: exponential backoff with jitter, then `dead`
+
+**Decision:** After a failed attempt, the delivery becomes `failed` with `next_attempt_at` set later. The wait doubles each time, starting at 30s and capped at 6h, with a random part ("equal jitter": half the wait is fixed, half is random). After 10 failures in a row it becomes `dead` and is never retried automatically.
+
+| Failure | Wait before the next try |
+|---|---|
+| 1 | 15–30 s |
+| 2 | 30–60 s |
+| 3 | 1–2 min |
+| 5 | 4–8 min |
+| 9 | ~1–2 h |
+| 10 | `dead` |
+
+Total: about 4 hours of trying. Everything is configurable (`DELIVERY_MAX_ATTEMPTS`, `RETRY_BASE_DELAY_MS`, `RETRY_MAX_DELAY_MS`).
+
+**Why:**
+- **Backoff:** a receiver that is down needs time to recover. Retrying every second would hammer it and waste our workers.
+- **Jitter:** if 1,000 deliveries fail together during an outage, without randomness they would all retry in the same second when it ends, and knock the receiver over again (the "thundering herd").
+- **A limit (`dead`):** some receivers never come back. Without a limit, the queue fills with deliveries that will never work.
+- **The retry IS the queue:** retrying just sets `next_attempt_at`. The same claim query picks it up when the time comes. No extra machinery.
+
+**Manual replay:** `POST /v1/deliveries/:id/replay` puts a finished delivery (`dead`, `failed` or `succeeded`) back to `pending` with a fresh set of retries. That's how you recover after fixing a receiver. It refuses (`409`) when the delivery is still queued or being sent, because replaying then would send it twice.
+
+**Cost:** Stripe retries for up to 3 days. 4 hours is shorter, but it's one config value.
+
+---
+
+## 11. Circuit breaker per endpoint
+
+**Decision:** Each endpoint counts its failures in a row. At 5, its "circuit opens": the worker skips all of that endpoint's deliveries for 5 minutes. After that, deliveries are tried again. One success closes the circuit and resets the count. One more failure re-opens it for another 5 minutes.
+
+**Why:** Imagine one customer's server is down and has 10,000 deliveries queued. Without a breaker, every worker round is filled with requests that will time out after 10 seconds each, and healthy customers wait behind them. With the breaker, the broken endpoint costs almost nothing while it's down. A test checks exactly this: a broken endpoint gets paused while a healthy one keeps receiving.
+
+**How it fits:** the claim query simply ignores deliveries whose endpoint has `circuit_open_until` in the future. Paused deliveries keep their place and their retry count. They're not "used up" while the endpoint is paused.
+
+**Cost:** When the pause ends, a whole batch for that endpoint may be tried at once (a textbook breaker lets exactly one "probe" through first). At this scale it's a few wasted requests. The improvement is to claim at most one delivery per endpoint in the "half-open" state.

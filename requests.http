@@ -1,4 +1,7 @@
 # Try the API from VS Code: install the "REST Client" extension, then click "Send Request".
+#
+# To see webhooks really arrive: open https://webhook.site, copy "Your unique URL",
+# and use it as the "url" below. Keep `npm run dev:worker` running in a second terminal.
 @base = http://localhost:3000
 
 ### Health check
@@ -50,3 +53,6 @@ GET {{base}}/v1/events?limit=10
 
 ### Get one event and its deliveries (paste an id from above)
 GET {{base}}/v1/events/PASTE-EVENT-ID-HERE
+
+### Get one delivery and every attempt made for it (paste a delivery id from the event above)
+GET {{base}}/v1/deliveries/PASTE-DELIVERY-ID-HERE

@@ -3,6 +3,7 @@ import { pinoHttp } from 'pino-http';
 import { pool } from './db/pool';
 import { logger } from './logger';
 import { errorHandler, notFoundHandler } from './middleware/error-handler';
+import { deliveriesRouter } from './modules/deliveries/deliveries.routes';
 import { endpointsRouter } from './modules/endpoints/endpoints.routes';
 import { eventsRouter } from './modules/events/events.routes';
 
@@ -25,6 +26,7 @@ export function createApp() {
 
   app.use('/v1/endpoints', endpointsRouter);
   app.use('/v1/events', eventsRouter);
+  app.use('/v1/deliveries', deliveriesRouter);
 
   app.use(notFoundHandler);
   app.use(errorHandler);
