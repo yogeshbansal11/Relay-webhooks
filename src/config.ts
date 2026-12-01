@@ -12,6 +12,16 @@ const envSchema = z.object({
     .enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'])
     .default('info'),
   DATABASE_URL: z.string().min(1, 'DATABASE_URL is required (see .env.example)'),
+  /** Max open connections to Postgres from this process. */
+  DB_POOL_MAX: z.coerce.number().int().min(1).max(100).default(10),
+  /**
+   * true = the API process also runs the delivery worker. Handy on hosts where a second,
+   * separate process costs money (free tiers). The separate `npm run worker` is better (decision 8).
+   */
+  RUN_WORKER_IN_PROCESS: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((value) => value === 'true'),
 
   // Delivery worker (week 2)
   /** How many deliveries the worker claims and sends at once. */

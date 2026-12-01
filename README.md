@@ -4,7 +4,18 @@
 
 This is the problem Stripe, GitHub and Shopify each solve internally for their webhooks. Relay is a standalone, open implementation of it.
 
-> **Status: Week 5 of 6.** The service (ingestion, idempotency, fan-out, delivery, retries, dead deliveries + replay, circuit breaker, signatures, API keys, rate limiting, SSRF protection) and the React dashboard are done and tested. See the [roadmap](docs/roadmap.md).
+**Highlights**
+
+- **At-least-once delivery** with retries (exponential backoff + jitter), dead-lettering and one-click replay.
+- **Postgres as the queue:** `FOR UPDATE SKIP LOCKED` + leases, so many workers never double-send and a crashed worker loses nothing. Proven by tests.
+- **Idempotent ingest:** a unique index makes duplicate requests impossible, even 10 at once.
+- **Per-endpoint circuit breaker:** one broken receiver can't slow down the rest.
+- **Security:** HMAC-SHA256 signed webhooks, hashed API keys, token-bucket rate limiting, SSRF protection that also defeats DNS rebinding.
+- **React dashboard** with live delivery status, attempt history and replay.
+- **Measured:** a load test found the worker's bottleneck, and one fix gave **+62% throughput** ([results](bench/RESULTS.md)).
+- **86 automated tests** against a real Postgres, run by GitHub Actions on every push, plus a Docker image.
+
+Every design choice and its trade-off is written up in [docs/decisions.md](docs/decisions.md).
 
 ## Why this exists
 
@@ -20,11 +31,14 @@ Sending a webhook looks like one `fetch()` call. In production it isn't:
 
 ```mermaid
 flowchart LR
-    C[Client app] -- "POST /v1/events<br/>Idempotency-Key" --> API[Relay API<br/>Express + TypeScript]
-    API -- "1 transaction:<br/>event + deliveries" --> PG[(PostgreSQL<br/>data + queue)]
-    W[Delivery worker] -- "claims due deliveries<br/>FOR UPDATE SKIP LOCKED" --> PG
-    W -- "HTTP POST" --> E1[Subscriber A]
-    W -- "HTTP POST" --> E2[Subscriber B]
+    C[Client app] -- "POST /v1/events<br/>API key + Idempotency-Key" --> API
+    D[Dashboard<br/>React] -- "polls /v1/*" --> API
+    subgraph Relay
+      API[API<br/>Express + TypeScript<br/>auth · rate limit] -- "1 transaction:<br/>event + deliveries" --> PG[(PostgreSQL<br/>data + queue)]
+      W[Delivery worker<br/>backoff · circuit breaker] -- "claim due deliveries<br/>FOR UPDATE SKIP LOCKED" --> PG
+    end
+    W -- "signed HTTP POST<br/>(SSRF-checked)" --> E1[Subscriber A]
+    W -- "signed HTTP POST" --> E2[Subscriber B]
 ```
 
 Postgres is the only piece of infrastructure: it stores everything and is also the worker's queue (see [decision 1](docs/decisions.md)).
@@ -40,7 +54,7 @@ The design decisions and their tradeoffs are in [docs/decisions.md](docs/decisio
 
 ## Quick start
 
-**Needs:** Node.js 22+, and Docker Desktop (for Postgres). No Docker? See "Without Docker" below.
+**Needs:** Node.js 22+ and a Postgres database: Docker Desktop (`docker compose up -d`) or a free [Neon](https://neon.tech) database (see "Without Docker" below).
 
 ```bash
 npm install
@@ -166,7 +180,39 @@ It refreshes every few seconds. In development run `npm run dashboard`. In produ
 npm test
 ```
 
-These are integration tests against a real Postgres test database (`TEST_DATABASE_URL`), not mocks. They cover fan-out rules, validation, idempotency (including the 10-concurrent-requests race) and error handling. The worker tests send real HTTP requests to a local fake receiver that can succeed, fail, redirect or hang, and check that two workers running at once never send the same delivery twice. As a safety check, the tests refuse to run if the database name doesn't contain `test`.
+86 tests, mostly integration tests against a real Postgres test database (`TEST_DATABASE_URL`), not mocks. They cover:
+
+- **Ingest:** fan-out rules, validation, idempotency (including 10 identical requests at the same moment).
+- **Delivery:** real HTTP to a local fake receiver that can succeed, fail, redirect or hang. Timeouts, network errors, every attempt recorded.
+- **Concurrency:** two workers at once never send the same delivery twice. A crashed worker's deliveries are picked up again.
+- **Reliability:** backoff timing, `dead` after N failures, replay, the circuit breaker pausing a broken endpoint while a healthy one keeps receiving.
+- **Security:** signatures verify (and fail when the body, secret or timestamp is tampered with), API keys (missing, wrong, revoked), rate limiting, SSRF (private IPs, `localhost`, a hostname that resolves to a private IP).
+
+As a safety check, the tests refuse to run if the database name doesn't contain `test`. GitHub Actions runs all of it on every push ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+
+## Performance
+
+`npm run loadtest` starts the real API, worker and a local receiver, sends events over HTTP and waits for every delivery to arrive. From a laptop to Neon in Singapore (~77 ms per database round trip):
+
+| | Before optimizing | After |
+|---|---|---|
+| Delivery throughput | 35.1 /s | **56.9 /s** |
+| End-to-end p50 (accepted → received) | 3.4 s | **1.8 s** |
+| Ingest p50 latency | 860 ms | **420 ms** |
+
+The fix: recording an attempt went from 5 database round trips to 1 SQL statement. Details and caveats in [bench/RESULTS.md](bench/RESULTS.md).
+
+## Deploy
+
+**Docker:** one image runs the API (default command, applies migrations first) or the worker:
+
+```bash
+docker build -t relay .
+docker run -p 3000:3000 -e DATABASE_URL=... relay                      # API + dashboard
+docker run -e DATABASE_URL=... relay node dist/worker.js                # worker
+```
+
+**Free, in one click (Render + Neon):** Render → New → Blueprint → select this repo ([`render.yaml`](render.yaml)) → paste your Neon `DATABASE_URL`. On the free plan the worker runs inside the API process (`RUN_WORKER_IN_PROCESS=true`). Then create an API key (`npm run api-key -- create "demo"` with the same `DATABASE_URL`) and open `/dashboard/`.
 
 ## Project structure
 
@@ -182,8 +228,9 @@ relay/
 │   ├── db/
 │   │   ├── pool.ts          # Postgres pool + withTransaction()
 │   │   └── migrate.ts       # tiny migration runner (advisory-locked)
-│   ├── lib/                 # errors, validation, hashing, canonical JSON
-│   ├── middleware/          # 404 + central error handler
+│   ├── lib/                 # errors, validation, hashing, signatures, SSRF checks
+│   ├── middleware/          # auth (API keys), rate limit, 404 + central error handler
+│   ├── scripts/             # npm run api-key
 │   └── modules/
 │       ├── endpoints/       # schema → repository → routes
 │       ├── events/          # schema → repository → service → routes
@@ -192,6 +239,10 @@ relay/
 │       └── stats/           # numbers for the dashboard
 ├── dashboard/               # React + Vite dashboard (its own package.json)
 ├── tests/                   # vitest + supertest integration tests
+├── bench/                   # load test + results
+├── .github/workflows/       # CI
+├── Dockerfile               # one image for API and worker
+├── render.yaml              # one-click deploy
 ├── docs/                    # design decisions + roadmap
 ├── docker-compose.yml       # local Postgres (optional)
 └── requests.http            # clickable API examples
@@ -205,11 +256,16 @@ Each module follows the same layers: **schema** (validates input) → **reposito
 |---|---|
 | `npm run dev` | Start the API with auto-reload |
 | `npm run dev:worker` | Start the delivery worker with auto-reload |
+| `npm run dashboard` | Start the dashboard dev server (run `npm run dashboard:install` once first) |
+| `npm run api-key -- create "name"` | Create an API key (also `list`, `revoke <id>`) |
+| `npm run loadtest` | Load test against the test database |
 | `npm run migrate` | Apply pending database migrations |
 | `npm test` | Run all tests |
 | `npm run typecheck` | Type-check without building |
-| `npm run build` / `npm start` | Compile to `dist/` and run the compiled build |
+| `npm run build` / `npm start` | Compile to `dist/` and run the compiled API |
+| `npm run worker` | Run the compiled worker |
+| `npm run dashboard:build` | Build the dashboard (the API then serves it at `/dashboard/`) |
 
 ## Tech
 
-TypeScript · Node.js 22 · Express 5 · PostgreSQL 16 (also the job queue) · zod · pino · Vitest + Supertest · Docker Compose. Coming next: React dashboard, GitHub Actions, k6 load tests.
+TypeScript · Node.js 22 · Express 5 · PostgreSQL 16 (also the job queue) · React 19 + Vite · zod · pino · Vitest + Supertest · Docker · GitHub Actions.

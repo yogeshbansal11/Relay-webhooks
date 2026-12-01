@@ -203,3 +203,24 @@ Total: about 4 hours of trying. Everything is configurable (`DELIVERY_MAX_ATTEMP
 - **Same origin:** in development Vite proxies `/v1` to the API. In production the API serves the page. Either way the browser sees one origin, so no CORS setup.
 
 **Cost:** The API key is kept in `localStorage`, so any script running on the page could read it. Acceptable for an internal admin tool with no third-party scripts. A public product would use a login session with an HttpOnly cookie instead.
+
+---
+
+## 17. Measure first, then cut database round trips
+
+**Decision:** Recording a delivery attempt is one SQL statement (three CTEs: update the delivery, insert the attempt, update the endpoint's circuit breaker) instead of a transaction with five round trips.
+
+**Why:** The load test (`npm run loadtest`, results in `bench/RESULTS.md`) showed the worker spending most of its time waiting on the database, not on HTTP. Against a remote database (~77 ms per round trip), 5 round trips per attempt cost ~400 ms. One statement is still atomic (a single Postgres statement either fully happens or doesn't), so no guarantee was lost. Result: **+62% delivery throughput, −48% median end-to-end latency.**
+
+**Cost:** One bigger SQL statement is harder to read than three small ones, so it's heavily commented. The same change would speed up ingest (4 round trips today), but `events.service.ts` was kept as explicit steps because it's the clearest illustration of decision 2.
+
+---
+
+## 18. Shipping: one Docker image, CI on every push
+
+**Decision:**
+- **One image** runs either the API (`node dist/index.js`, the default, which applies migrations first) or the worker (`node dist/worker.js`). Multi-stage build: the final image has only compiled JS, production dependencies, the built dashboard and the SQL migrations. It runs as a non-root user.
+- **GitHub Actions** on every push: type-check, the full test suite against a real Postgres service container, build, dashboard build, the load test (results on the run's summary page), and a Docker build.
+- **Free-tier deploy** (Render + Neon): `RUN_WORKER_IN_PROCESS=true` runs the worker inside the API process, because a separate worker process isn't free. That knowingly gives up decision 8's isolation to make a public demo cost nothing. Flipping one variable and adding a worker service restores it.
+
+**Why:** "Works on my machine" isn't enough for a delivery system. CI proves every commit passes the same tests on a clean machine, and the image makes the deploy repeatable.

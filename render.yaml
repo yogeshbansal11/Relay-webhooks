@@ -1,0 +1,21 @@
+# Render "Blueprint": deploys Relay from this repo in one click.
+# Render dashboard → New → Blueprint → pick this repo. It asks for DATABASE_URL (your Neon URL).
+#
+# Free plan: the API also runs the delivery worker (RUN_WORKER_IN_PROCESS), because a separate
+# background worker isn't free on Render. Free services sleep after ~15 minutes without traffic;
+# the first request wakes it up (takes ~30-60s), and the worker catches up on anything due.
+services:
+  - type: web
+    name: relay
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false # you paste it in the Render dashboard; never committed
+      - key: NODE_ENV
+        value: production
+      - key: RUN_WORKER_IN_PROCESS
+        value: 'true'
+      - key: LOG_LEVEL
+        value: info

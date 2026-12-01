@@ -1,4 +1,4 @@
-import { pool, withTransaction } from '../../db/pool';
+import { pool } from '../../db/pool';
 import { config } from '../../config';
 import { SIGNATURE_HEADER, signPayload } from '../../lib/signature';
 import { logger } from '../../logger';
@@ -77,18 +77,16 @@ async function processDelivery(delivery: ClaimedDelivery, options: WorkerOptions
   const next = decideNextStep(result, delivery.consecutive_failures, options);
 
   try {
-    await withTransaction((client) =>
-      recordAttempt(client, {
-        deliveryId: delivery.id,
-        endpointId: delivery.endpoint_id,
-        result,
-        next,
-        circuitBreaker: {
-          threshold: options.circuitBreakerThreshold,
-          cooldownMs: options.circuitBreakerCooldownMs,
-        },
-      }),
-    );
+    await recordAttempt(pool, {
+      deliveryId: delivery.id,
+      endpointId: delivery.endpoint_id,
+      result,
+      next,
+      circuitBreaker: {
+        threshold: options.circuitBreakerThreshold,
+        cooldownMs: options.circuitBreakerCooldownMs,
+      },
+    });
   } catch (err) {
     // We sent it but couldn't save the result. The lease will run out and the delivery
     // will be sent again. That's a duplicate, which at-least-once delivery allows.

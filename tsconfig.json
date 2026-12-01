@@ -15,5 +15,5 @@
     "sourceMap": true,
     "noEmit": true
   },
-  "include": ["src", "tests", "vitest.config.mts"]
+  "include": ["src", "tests", "bench", "vitest.config.mts"]
 }

@@ -21,6 +21,7 @@
     "migrate": "tsx src/db/migrate.ts",
     "migrate:prod": "node dist/db/migrate.js",
     "test": "vitest run",
+    "loadtest": "tsx bench/load-test.ts",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit"
   },

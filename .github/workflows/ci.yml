@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: Type-check, test, build
+    runs-on: ubuntu-latest
+
+    # A real Postgres for the integration tests, like the one on your laptop.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: relay
+          POSTGRES_PASSWORD: relay
+          POSTGRES_DB: relay_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U relay"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgres://relay:relay@localhost:5432/relay_test
+      TEST_DATABASE_URL: postgres://relay:relay@localhost:5432/relay_test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            dashboard/package-lock.json
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+      - run: npm run dashboard:install
+      - run: npm run dashboard:build
+
+      # Real numbers against a local Postgres (no network in between). Shown on the run's summary page.
+      - name: Load test
+        run: npm run loadtest --silent -- --events 1000 --concurrency 50 >> "$GITHUB_STEP_SUMMARY"
+
+  docker:
+    name: Docker image builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t relay:ci .

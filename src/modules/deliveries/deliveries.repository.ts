@@ -123,70 +123,69 @@ export interface RecordAttemptInput {
 }
 
 /**
- * Saves the result of one HTTP attempt and updates the delivery and its endpoint to match.
- * Run this inside a transaction so they never disagree.
+ * Saves the result of one HTTP attempt, and updates the delivery and its endpoint to match.
+ *
+ * It's ONE SQL statement with three parts (CTEs). A single statement is atomic on its own, so
+ * the three writes can never disagree, and it costs one database round trip instead of five
+ * (BEGIN + 3 writes + COMMIT). The load test showed round trips were the bottleneck (decision 17).
  */
 export async function recordAttempt(db: Queryable, input: RecordAttemptInput): Promise<void> {
   const { deliveryId, endpointId, result, next } = input;
   const retryInMs = next.status === 'failed' ? next.retryInMs : null;
 
-  // Update the delivery first: this locks its row, so two attempts can't get the same number.
-  const { rows } = await db.query<{ attempt_count: number }>(
-    `UPDATE deliveries
-     SET status = $2,
-         attempt_count = attempt_count + 1,
-         consecutive_failures = CASE WHEN $2 = 'succeeded' THEN 0 ELSE consecutive_failures + 1 END,
-         next_attempt_at = CASE WHEN $5::bigint IS NULL THEN next_attempt_at
-                                ELSE now() + $5::bigint * interval '1 millisecond' END,
-         last_attempt_at = now(),
-         last_status_code = $3,
-         last_error = $4,
-         locked_until = NULL,
-         updated_at = now()
-     WHERE id = $1
-     RETURNING attempt_count`,
-    [deliveryId, next.status, result.statusCode, result.error, retryInMs],
-  );
-  const attemptNumber = rows[0]?.attempt_count;
-  if (attemptNumber === undefined) return; // The delivery was deleted (e.g. its endpoint was removed).
-
   await db.query(
-    `INSERT INTO delivery_attempts
-       (delivery_id, attempt_number, succeeded, status_code, duration_ms, error, response_body)
-     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    `WITH
+     -- 1. The delivery: new status, one more attempt, when to retry.
+     --    Updating it locks its row, so two attempts can never get the same number.
+     delivery AS (
+       UPDATE deliveries
+       SET status = $2,
+           attempt_count = attempt_count + 1,
+           consecutive_failures = CASE WHEN $5::boolean THEN 0 ELSE consecutive_failures + 1 END,
+           next_attempt_at = CASE WHEN $6::bigint IS NULL THEN next_attempt_at
+                                  ELSE now() + $6::bigint * interval '1 millisecond' END,
+           last_attempt_at = now(),
+           last_status_code = $3,
+           last_error = $4,
+           locked_until = NULL,
+           updated_at = now()
+       WHERE id = $1
+       RETURNING id, attempt_count
+     ),
+     -- 2. The attempt log. Numbered from the delivery's new attempt_count.
+     attempt AS (
+       INSERT INTO delivery_attempts
+         (delivery_id, attempt_number, succeeded, status_code, duration_ms, error, response_body)
+       SELECT id, attempt_count, $5::boolean, $3, $7, $4, $8 FROM delivery
+     )
+     -- 3. The endpoint's circuit breaker.
+     --    Success: reset it (skipped when there's nothing to reset, so a busy healthy endpoint
+     --    isn't rewritten on every delivery).
+     --    Failure: count it. Reaching the threshold opens the circuit (pauses the endpoint).
+     --    A failure while over the threshold re-opens it, so it stays paused until a success.
+     UPDATE endpoints
+     SET consecutive_failures = CASE WHEN $5::boolean THEN 0 ELSE consecutive_failures + 1 END,
+         circuit_open_until = CASE
+           WHEN $5::boolean THEN NULL
+           WHEN consecutive_failures + 1 >= $10 THEN now() + $11::bigint * interval '1 millisecond'
+           ELSE circuit_open_until END
+     WHERE id = $9
+       AND EXISTS (SELECT 1 FROM delivery)
+       AND (NOT $5::boolean OR consecutive_failures <> 0 OR circuit_open_until IS NOT NULL)`,
     [
       deliveryId,
-      attemptNumber,
-      result.succeeded,
+      next.status,
       result.statusCode,
-      result.durationMs,
       result.error,
+      result.succeeded,
+      retryInMs,
+      result.durationMs,
       result.responseBody,
+      endpointId,
+      input.circuitBreaker.threshold,
+      input.circuitBreaker.cooldownMs,
     ],
   );
-
-  if (result.succeeded) {
-    // A success closes the circuit. The WHERE skips the write when there's nothing to reset,
-    // so a busy, healthy endpoint isn't rewritten on every delivery.
-    await db.query(
-      `UPDATE endpoints SET consecutive_failures = 0, circuit_open_until = NULL
-       WHERE id = $1 AND (consecutive_failures <> 0 OR circuit_open_until IS NOT NULL)`,
-      [endpointId],
-    );
-  } else {
-    // Count the failure. Reaching the threshold opens the circuit (pauses the endpoint) for a while.
-    // A failure while already over the threshold re-opens it, so after the pause ends
-    // the endpoint is paused again until a delivery succeeds.
-    await db.query(
-      `UPDATE endpoints
-       SET consecutive_failures = consecutive_failures + 1,
-           circuit_open_until = CASE WHEN consecutive_failures + 1 >= $2
-                                     THEN now() + $3::bigint * interval '1 millisecond'
-                                     ELSE circuit_open_until END
-       WHERE id = $1`,
-      [endpointId, input.circuitBreaker.threshold, input.circuitBreaker.cooldownMs],
-    );
-  }
 }
 
 export async function findDeliveryById(db: Queryable, id: string): Promise<DeliveryRow | null> {

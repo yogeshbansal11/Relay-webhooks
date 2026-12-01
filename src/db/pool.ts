@@ -5,7 +5,7 @@ import { logger } from '../logger';
 // One shared connection pool for the whole process.
 export const pool = new Pool({
   connectionString: config.DATABASE_URL,
-  max: 10,
+  max: config.DB_POOL_MAX,
 });
 
 pool.on('error', (err) => {

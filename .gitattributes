@@ -1,0 +1,2 @@
+# Store text files with LF line endings in git, on every OS (matches .editorconfig).
+* text=auto eol=lf

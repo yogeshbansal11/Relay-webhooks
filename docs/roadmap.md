@@ -7,7 +7,7 @@
 | 3 | Reliability: exponential backoff + jitter, dead-letter state, manual replay, circuit breaker per endpoint | ✅ Done |
 | 4 | Security: HMAC-SHA256 signatures, API keys, rate limiting, SSRF protection (block private IPs) | ✅ Done |
 | 5 | React dashboard: endpoints, event log, live delivery status, replay button | ✅ Done |
-| 6 | Ship it: Dockerfile, GitHub Actions CI, load test with real numbers, deploy, final README | ⏳ Next |
+| 6 | Ship it: Dockerfile, GitHub Actions CI, load test with real numbers, deploy, final README | ✅ Done (deploy: see below) |
 
 ## Week 2 (done)
 
@@ -38,7 +38,28 @@
 - Live updates by polling (decision 16). Served by the API at `/dashboard/` once built.
 - New API routes for it: `GET /v1/stats`, `PATCH /v1/endpoints/:id`, delivery counts in `GET /v1/events`.
 
+## Week 6 (done)
+
+- `Dockerfile` (multi-stage, non-root) + `.dockerignore`. One image for API and worker.
+- `.github/workflows/ci.yml`: type-check, tests on a real Postgres, build, dashboard build, load test, Docker build.
+- `npm run loadtest`, with real numbers in `bench/RESULTS.md`. Found the worker's bottleneck and fixed it: +62% throughput (decision 17).
+- `render.yaml` for a one-click free deploy on Render + Neon.
+
+### Still to do by hand (needs your accounts)
+
+1. **GitHub:** create an empty repo, then `git remote add origin <url>` and `git push -u origin main`. CI runs on the first push.
+2. **Deploy:** Render → New → Blueprint → pick the repo → paste your Neon `DATABASE_URL`. Then create an API key against the Neon database (`npm run api-key -- create "demo"` locally, since it's the same database) and open `https://<your-app>.onrender.com/dashboard/`.
+3. Put the live link and the CI badge at the top of the README.
+
+## Ideas after week 6
+
+- Ingest in one SQL statement (decision 17): about 4× fewer round trips per event.
+- Accounts (multi-tenant): each API key only sees its own endpoints and events.
+- Signing secret rotation (two valid secrets during a transition).
+- `LISTEN/NOTIFY` so the worker wakes up instantly instead of polling every second.
+- Expire old idempotency keys and old attempt logs (a cleanup job).
+
 ## Known limitations (on purpose, for now)
 
 - Single tenant: there is no "account" concept yet. Every endpoint and event is global.
-- Idempotency keys never expire.
+- Idempotency keys and attempt logs never expire (no cleanup job yet).
