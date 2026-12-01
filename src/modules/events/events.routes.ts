@@ -4,6 +4,7 @@ import { NotFoundError } from '../../lib/errors';
 import { parse, parseId } from '../../lib/validate';
 import { toDeliveryDto } from '../deliveries/deliveries.routes';
 import {
+  countDeliveriesByStatus,
   findEventById,
   listDeliveriesForEvent,
   listRecentEvents,
@@ -38,7 +39,11 @@ eventsRouter.post('/', async (req, res) => {
 eventsRouter.get('/', async (req, res) => {
   const { limit } = parse(listEventsQuerySchema, req.query);
   const rows = await listRecentEvents(pool, limit);
-  res.json({ data: rows.map(toEventDto) });
+  // One extra query for the whole page (not one per event), so the dashboard can show "2/3 delivered".
+  const counts = await countDeliveriesByStatus(pool, rows.map((row) => row.id));
+  res.json({
+    data: rows.map((row) => ({ ...toEventDto(row), deliveryCounts: counts.get(row.id) ?? {} })),
+  });
 });
 
 // GET /v1/events/:id  -> one event plus the status of each of its deliveries

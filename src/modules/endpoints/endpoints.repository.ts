@@ -73,3 +73,25 @@ export async function findEndpointById(db: Queryable, id: string): Promise<Endpo
   const { rows } = await db.query<EndpointRow>('SELECT * FROM endpoints WHERE id = $1', [id]);
   return rows[0] ?? null;
 }
+
+/**
+ * Pauses (false) or resumes (true) an endpoint. A paused endpoint gets no new deliveries,
+ * and its queued ones wait. Resuming also resets the circuit breaker: a human decided it's fixed.
+ */
+export async function setEndpointActive(
+  db: Queryable,
+  id: string,
+  isActive: boolean,
+): Promise<EndpointRow | null> {
+  const { rows } = await db.query<EndpointRow>(
+    `UPDATE endpoints
+     SET is_active = $2,
+         consecutive_failures = CASE WHEN $2 THEN 0 ELSE consecutive_failures END,
+         circuit_open_until = CASE WHEN $2 THEN NULL ELSE circuit_open_until END,
+         updated_at = now()
+     WHERE id = $1
+     RETURNING *`,
+    [id, isActive],
+  );
+  return rows[0] ?? null;
+}

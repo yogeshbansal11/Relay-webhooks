@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import express from 'express';
 import { pinoHttp } from 'pino-http';
 import { config } from './config';
@@ -9,6 +11,7 @@ import { rateLimit, type RateLimitOptions } from './middleware/rate-limit';
 import { deliveriesRouter } from './modules/deliveries/deliveries.routes';
 import { createEndpointsRouter } from './modules/endpoints/endpoints.routes';
 import { eventsRouter } from './modules/events/events.routes';
+import { statsRouter } from './modules/stats/stats.routes';
 
 export interface AppOptions {
   rateLimit: RateLimitOptions;
@@ -46,7 +49,17 @@ export function createApp(overrides: Partial<AppOptions> = {}) {
   v1.use('/endpoints', createEndpointsRouter({ allowPrivateDestinations: options.allowPrivateDestinations }));
   v1.use('/events', eventsRouter);
   v1.use('/deliveries', deliveriesRouter);
+  v1.use('/stats', statsRouter);
   app.use('/v1', v1);
+
+  // The React dashboard, once built (`npm run dashboard:build`). In development it runs on
+  // its own dev server instead (`npm run dashboard`). The page itself is public; it asks
+  // for an API key and sends it with every /v1 call, like any other client.
+  const dashboardDir = path.resolve(__dirname, '../dashboard/dist');
+  if (fs.existsSync(dashboardDir)) {
+    app.use('/dashboard', express.static(dashboardDir));
+    app.get('/', (_req, res) => res.redirect('/dashboard/'));
+  }
 
   app.use(notFoundHandler);
   app.use(errorHandler);

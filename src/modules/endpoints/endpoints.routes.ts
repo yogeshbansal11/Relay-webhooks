@@ -4,11 +4,12 @@ import { generateSigningSecret } from '../../lib/crypto';
 import { NotFoundError } from '../../lib/errors';
 import { assertPublicUrl } from '../../lib/ssrf';
 import { parse, parseId } from '../../lib/validate';
-import { createEndpointSchema } from './endpoints.schema';
+import { createEndpointSchema, updateEndpointSchema } from './endpoints.schema';
 import {
   findEndpointById,
   insertEndpoint,
   listEndpoints,
+  setEndpointActive,
   toEndpointDto,
 } from './endpoints.repository';
 
@@ -43,6 +44,15 @@ export function createEndpointsRouter(options: EndpointsRouterOptions) {
   router.get('/:id', async (req, res) => {
     const id = parseId(req.params.id, 'Endpoint');
     const row = await findEndpointById(pool, id);
+    if (!row) throw new NotFoundError('Endpoint');
+    res.json(toEndpointDto(row));
+  });
+
+  // PATCH /v1/endpoints/:id  { "isActive": false }  -> pause or resume an endpoint by hand
+  router.patch('/:id', async (req, res) => {
+    const id = parseId(req.params.id, 'Endpoint');
+    const { isActive } = parse(updateEndpointSchema, req.body);
+    const row = await setEndpointActive(pool, id, isActive);
     if (!row) throw new NotFoundError('Endpoint');
     res.json(toEndpointDto(row));
   });

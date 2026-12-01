@@ -13,3 +13,8 @@ export const createEndpointSchema = z.object({
 });
 
 export type CreateEndpointInput = z.infer<typeof createEndpointSchema>;
+
+/** PATCH /v1/endpoints/:id. Only pausing/resuming for now. */
+export const updateEndpointSchema = z.object({
+  isActive: z.boolean(),
+});

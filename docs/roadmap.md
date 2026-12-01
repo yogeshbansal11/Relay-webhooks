@@ -6,8 +6,8 @@
 | 2 | Delivery worker: Postgres queue (`SKIP LOCKED`), HTTP delivery with timeouts, record every attempt, crash recovery | ✅ Done |
 | 3 | Reliability: exponential backoff + jitter, dead-letter state, manual replay, circuit breaker per endpoint | ✅ Done |
 | 4 | Security: HMAC-SHA256 signatures, API keys, rate limiting, SSRF protection (block private IPs) | ✅ Done |
-| 5 | React dashboard: endpoints, event log, live delivery status, replay button | ⏳ Next |
-| 6 | Ship it: Dockerfile, GitHub Actions CI, k6 load test with real numbers, deploy, final README | |
+| 5 | React dashboard: endpoints, event log, live delivery status, replay button | ✅ Done |
+| 6 | Ship it: Dockerfile, GitHub Actions CI, load test with real numbers, deploy, final README | ⏳ Next |
 
 ## Week 2 (done)
 
@@ -31,6 +31,12 @@
 - API keys on every `/v1` route, stored as SHA-256 hashes, managed with `npm run api-key` (decision 14).
 - Token-bucket rate limit per key, `429` + `Retry-After` (decision 15).
 - SSRF protection at registration and at connection time, including DNS rebinding (decision 12).
+
+## Week 5 (done)
+
+- React dashboard in `dashboard/`: stats bar, events with per-delivery status, attempt history, endpoints (add, pause/resume, circuit state), dead deliveries with Replay / Replay all.
+- Live updates by polling (decision 16). Served by the API at `/dashboard/` once built.
+- New API routes for it: `GET /v1/stats`, `PATCH /v1/endpoints/:id`, delivery counts in `GET /v1/events`.
 
 ## Known limitations (on purpose, for now)
 

@@ -4,7 +4,7 @@
 
 This is the problem Stripe, GitHub and Shopify each solve internally for their webhooks. Relay is a standalone, open implementation of it.
 
-> **Status: Week 4 of 6.** Ingestion, idempotency, fan-out, HTTP delivery, retries with backoff, dead deliveries + replay, a per-endpoint circuit breaker, signed webhooks, API keys, rate limiting and SSRF protection are done and tested. See the [roadmap](docs/roadmap.md).
+> **Status: Week 5 of 6.** The service (ingestion, idempotency, fan-out, delivery, retries, dead deliveries + replay, circuit breaker, signatures, API keys, rate limiting, SSRF protection) and the React dashboard are done and tested. See the [roadmap](docs/roadmap.md).
 
 ## Why this exists
 
@@ -50,6 +50,8 @@ npm run migrate               # creates the tables
 npm run api-key -- create "my laptop"   # prints an API key: copy it
 npm run dev                   # terminal 1: API on http://localhost:3000
 npm run dev:worker            # terminal 2: the delivery worker
+npm run dashboard:install     # once
+npm run dashboard             # terminal 3: dashboard on http://localhost:5173/dashboard/
 ```
 
 Check it's alive: open http://localhost:3000/health and you should see `{"status":"ok"}`.
@@ -65,9 +67,11 @@ Every `/v1` request needs an API key: `Authorization: Bearer rk_...`. Create one
 | Method | Path | What it does |
 |---|---|---|
 | `GET` | `/health` | API + database health check (no key needed) |
+| `GET` | `/v1/stats` | Delivery counts by status, events in the last 24h, endpoint health |
 | `POST` | `/v1/endpoints` | Register a URL to receive events. Returns its signing secret **once**. |
 | `GET` | `/v1/endpoints` | List endpoints |
-| `GET` | `/v1/endpoints/:id` | Get one endpoint |
+| `GET` | `/v1/endpoints/:id` | Get one endpoint (includes circuit breaker state) |
+| `PATCH` | `/v1/endpoints/:id` | `{"isActive": false}` pauses an endpoint, `true` resumes it |
 | `POST` | `/v1/events` | Accept an event and fan it out. Supports `Idempotency-Key`. |
 | `GET` | `/v1/events?limit=20` | Recent events, newest first |
 | `GET` | `/v1/events/:id` | One event plus the status of each delivery |
@@ -145,6 +149,17 @@ Every error has the same shape:
 { "error": { "code": "validation_error", "message": "The request is invalid", "details": [ { "path": "url", "message": "..." } ] } }
 ```
 
+## Dashboard
+
+A React app in [`dashboard/`](dashboard/) that uses the same public API (and API key) as any client:
+
+- **Stats bar:** events in the last 24h, delivered / waiting / retrying / dead, paused endpoints.
+- **Events:** recent events with "2/3 delivered". Click one to see each delivery, then click a delivery to see every attempt (status code, time, error, response body) and **Replay** it.
+- **Endpoints:** add one (the signing secret is shown once), see if it's healthy or paused by the circuit breaker, pause or resume it.
+- **Dead:** deliveries that failed too many times, with **Replay** and **Replay all**.
+
+It refreshes every few seconds. In development run `npm run dashboard`. In production, `npm run dashboard:build` and the API serves it at `/dashboard/`.
+
 ## Tests
 
 ```bash
@@ -172,7 +187,10 @@ relay/
 │   └── modules/
 │       ├── endpoints/       # schema → repository → routes
 │       ├── events/          # schema → repository → service → routes
-│       └── deliveries/      # repository → sender (HTTP) → worker (loop) → routes
+│       ├── deliveries/      # repository → sender (HTTP) → worker (loop) → routes
+│       ├── api-keys/        # create / check / revoke keys
+│       └── stats/           # numbers for the dashboard
+├── dashboard/               # React + Vite dashboard (its own package.json)
 ├── tests/                   # vitest + supertest integration tests
 ├── docs/                    # design decisions + roadmap
 ├── docker-compose.yml       # local Postgres (optional)

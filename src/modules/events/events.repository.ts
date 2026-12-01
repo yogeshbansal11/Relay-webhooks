@@ -92,3 +92,26 @@ export async function listRecentEvents(db: Queryable, limit: number): Promise<Ev
   );
   return rows;
 }
+
+/** For a list of events: how many of each event's deliveries are in each status. */
+export async function countDeliveriesByStatus(
+  db: Queryable,
+  eventIds: string[],
+): Promise<Map<string, Record<string, number>>> {
+  const result = new Map<string, Record<string, number>>();
+  if (eventIds.length === 0) return result;
+
+  const { rows } = await db.query<{ event_id: string; status: string; count: number }>(
+    `SELECT event_id, status, count(*)::int AS count
+     FROM deliveries
+     WHERE event_id = ANY($1::uuid[])
+     GROUP BY event_id, status`,
+    [eventIds],
+  );
+  for (const row of rows) {
+    const counts = result.get(row.event_id) ?? {};
+    counts[row.status] = row.count;
+    result.set(row.event_id, counts);
+  }
+  return result;
+}

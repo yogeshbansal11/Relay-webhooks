@@ -190,3 +190,16 @@ Total: about 4 hours of trying. Everything is configurable (`DELIVERY_MAX_ATTEMP
 **Why a token bucket:** it allows short bursts (a batch job sending 50 events at once is fine) while capping the long-run average. A simple "600 per minute" counter allows 1,200 requests in 2 seconds around the minute boundary.
 
 **Cost:** Buckets live in the API process's memory. With 3 API servers, a key could make 3× the requests. The fix is a shared store (Redis `INCR`, or a Postgres table) when there's more than one server.
+
+---
+
+## 16. Dashboard: React + polling, served by the API
+
+**Decision:** The dashboard (`dashboard/`) is a React + Vite app that only uses the public API, with the same API key as any other client. "Live" status comes from polling every 2–3 seconds (paused while the browser tab is hidden). In production the API serves the built files at `/dashboard/`, so there is one thing to deploy.
+
+**Why:**
+- **Only the public API:** the dashboard has no secret backdoor. Anything it can do, a customer's script can do. That also kept the API honest: building the dashboard showed it needed `GET /v1/stats`, `GET /v1/deliveries?status=` and `PATCH /v1/endpoints/:id`.
+- **Polling instead of WebSockets / Server-Sent Events:** delivery status changes every few seconds at most, and polling a few small JSON endpoints is simple, survives restarts and proxies, and needs no extra server state. SSE would be the upgrade if many people watched the dashboard at once.
+- **Same origin:** in development Vite proxies `/v1` to the API. In production the API serves the page. Either way the browser sees one origin, so no CORS setup.
+
+**Cost:** The API key is kept in `localStorage`, so any script running on the page could read it. Acceptable for an internal admin tool with no third-party scripts. A public product would use a login session with an HttpOnly cookie instead.

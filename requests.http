@@ -74,3 +74,14 @@ Authorization: Bearer {{apiKey}}
 ### Replay a delivery (paste a delivery id)
 POST {{base}}/v1/deliveries/PASTE-DELIVERY-ID-HERE/replay
 Authorization: Bearer {{apiKey}}
+
+### Dashboard numbers
+GET {{base}}/v1/stats
+Authorization: Bearer {{apiKey}}
+
+### Pause an endpoint (paste an endpoint id). Use true to resume.
+PATCH {{base}}/v1/endpoints/PASTE-ENDPOINT-ID-HERE
+Authorization: Bearer {{apiKey}}
+Content-Type: application/json
+
+{ "isActive": false }
