@@ -7,8 +7,10 @@ import { decideNextStep, type RetryPolicy } from './deliveries.retry';
 import { sendWebhook } from './deliveries.sender';
 
 export interface WorkerOptions extends RetryPolicy {
-  /** Max deliveries claimed and sent at the same time. */
+  /** Max deliveries this worker sends at the same time (its number of "slots"). */
   batchSize: number;
+  /** Max deliveries in flight for ONE endpoint, so a slow endpoint can't take every slot. */
+  maxInFlightPerEndpoint: number;
   /** How long to wait before looking again when there was nothing to send. */
   pollIntervalMs: number;
   /** How long one HTTP attempt may take. */
@@ -28,6 +30,7 @@ export interface WorkerOptions extends RetryPolicy {
 
 export const defaultWorkerOptions: WorkerOptions = {
   batchSize: config.WORKER_BATCH_SIZE,
+  maxInFlightPerEndpoint: config.WORKER_MAX_IN_FLIGHT_PER_ENDPOINT,
   pollIntervalMs: config.WORKER_POLL_INTERVAL_MS,
   timeoutMs: config.DELIVERY_TIMEOUT_MS,
   leaseMs: config.DELIVERY_TIMEOUT_MS + 50_000,
@@ -100,59 +103,108 @@ async function processDelivery(delivery: ClaimedDelivery, options: WorkerOptions
   else logger.error(log, 'Delivery failed too many times, marked dead');
 }
 
+function claim(options: WorkerOptions, limit: number): Promise<ClaimedDelivery[]> {
+  return claimDueDeliveries(pool, limit, options.leaseMs, options.maxInFlightPerEndpoint);
+}
+
 /**
- * One round of work: claim what's due, send it all in parallel, record the results.
+ * One round of work: claim what's due, send it all in parallel, wait for every result.
  * Returns how many deliveries it handled (0 = nothing was due).
+ * Tests use this because it's easy to reason about. The real worker uses startWorker below.
  */
 export async function runWorkerOnce(options: WorkerOptions = defaultWorkerOptions): Promise<number> {
-  const deliveries = await claimDueDeliveries(pool, options.batchSize, options.leaseMs);
+  const deliveries = await claim(options, options.batchSize);
   await Promise.all(deliveries.map((delivery) => processDelivery(delivery, options)));
   return deliveries.length;
 }
 
 export interface RunningWorker {
-  /** Finishes the current round, then stops. */
+  /** Stops claiming new deliveries, waits for the ones being sent, then stops. */
   stop(): Promise<void>;
 }
 
 /**
- * Keeps running rounds forever. If a round found work, it starts the next one straight away.
- * If it found nothing, it waits pollIntervalMs first, so an idle worker barely touches the database.
+ * Runs forever with `batchSize` slots. Each delivery uses one slot while it is being sent.
+ * The moment a slot frees up, the worker claims more work for it.
+ *
+ * (Before decision 19 it worked in rounds: claim 10, wait for ALL 10, claim again. Then one
+ * receiver that took 10 seconds to time out made 9 fast deliveries' slots sit idle for 10 seconds.)
+ *
+ * When there's nothing to claim, it waits pollIntervalMs, so an idle worker barely touches the database.
  */
 export function startWorker(options: WorkerOptions = defaultWorkerOptions): RunningWorker {
   let stopping = false;
-  const sleep = { cancel: () => {} };
+  const inFlight = new Set<Promise<void>>();
+
+  // A way to wake the loop early: a delivery finished (a slot is free) or stop() was called.
+  // `woken` remembers a wake-up that happened while the loop was busy claiming, so it isn't lost.
+  let woken = false;
+  let wakeUp = () => {
+    woken = true;
+  };
+  function waitForWakeUp(timeoutMs: number | null): Promise<void> {
+    if (woken) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const timer = timeoutMs === null ? null : setTimeout(done, timeoutMs);
+      function done() {
+        if (timer) clearTimeout(timer);
+        wakeUp = () => {
+          woken = true;
+        };
+        resolve();
+      }
+      wakeUp = done;
+    });
+  }
 
   const loop = (async () => {
-    logger.info({ batchSize: options.batchSize, timeoutMs: options.timeoutMs }, 'Delivery worker started');
+    logger.info(
+      {
+        slots: options.batchSize,
+        maxInFlightPerEndpoint: options.maxInFlightPerEndpoint,
+        timeoutMs: options.timeoutMs,
+      },
+      'Delivery worker started',
+    );
 
     while (!stopping) {
-      let handled = 0;
-      try {
-        handled = await runWorkerOnce(options);
-      } catch (err) {
-        // For example, the database is unreachable. Log it, wait, and try again.
-        logger.error({ err }, 'Worker round failed');
+      woken = false;
+      const freeSlots = options.batchSize - inFlight.size;
+      let claimed = 0;
+
+      if (freeSlots > 0) {
+        try {
+          const deliveries = await claim(options, freeSlots);
+          claimed = deliveries.length;
+          for (const delivery of deliveries) {
+            // processDelivery never throws, so a slot is always given back.
+            const sending: Promise<void> = processDelivery(delivery, options).finally(() => {
+              inFlight.delete(sending);
+              wakeUp();
+            });
+            inFlight.add(sending);
+          }
+        } catch (err) {
+          // For example, the database is unreachable. Log it, wait, and try again.
+          logger.error({ err }, 'Worker could not claim deliveries');
+        }
       }
 
-      if (handled === 0 && !stopping) {
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, options.pollIntervalMs);
-          sleep.cancel = () => {
-            clearTimeout(timer);
-            resolve();
-          };
-        });
-      }
+      if (stopping) break;
+      // Got everything we asked for: all slots are busy, so wait until one frees up.
+      // Got less: nothing more is due right now. Look again after pollIntervalMs,
+      // or sooner if a slot frees up (that endpoint may now have room for its next delivery).
+      await waitForWakeUp(claimed === freeSlots && freeSlots > 0 ? null : options.pollIntervalMs);
     }
 
+    await Promise.all(inFlight);
     logger.info('Delivery worker stopped');
   })();
 
   return {
     async stop() {
       stopping = true;
-      sleep.cancel();
+      wakeUp();
       await loop;
     },
   };

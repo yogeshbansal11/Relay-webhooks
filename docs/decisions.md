@@ -224,3 +224,20 @@ Total: about 4 hours of trying. Everything is configurable (`DELIVERY_MAX_ATTEMP
 - **Free-tier deploy** (Render + Neon): `RUN_WORKER_IN_PROCESS=true` runs the worker inside the API process, because a separate worker process isn't free. That knowingly gives up decision 8's isolation to make a public demo cost nothing. Flipping one variable and adding a worker service restores it.
 
 **Why:** "Works on my machine" isn't enough for a delivery system. CI proves every commit passes the same tests on a clean machine, and the image makes the deploy repeatable.
+
+---
+
+## 19. Fairness: one slow receiver must not slow down everyone else
+
+**The bug:** The worker worked in rounds: claim 10 deliveries, send them, wait for **all 10** to finish, then claim again. Deliveries were taken oldest first, with no limit per endpoint. So if one customer's URL was slow and had a big backlog, it took most of the 10 slots, and every round waited for its 10-second timeout. Healthy customers' webhooks went from ~14 ms to ~23 seconds.
+
+**Decision:** Two changes, and each fixes half of the problem:
+1. **Slots, not rounds.** The worker has `WORKER_BATCH_SIZE` slots. When one delivery finishes, its slot is refilled right away. A slow delivery only blocks its own slot.
+2. **A cap per endpoint.** At most `WORKER_MAX_IN_FLIGHT_PER_ENDPOINT` (default 3) deliveries are sent to one endpoint at a time. The claim query takes each endpoint's oldest few due deliveries minus the ones already in flight, so a big backlog for one endpoint can't fill every slot.
+
+**Proof:** a test with 20 deliveries queued for a receiver that never answers, then 1 for a healthy receiver. Before the fix, the healthy one waited 3.9 s. Now it arrives in well under 1 s.
+
+**Cost:**
+- The claim query is more complex (it looks at each active endpoint), so migration 005 adds two indexes for it.
+- The cap is per check, not a hard lock: two workers claiming at the same moment can each see free room, so one endpoint can briefly get up to (cap x number of workers).
+- A single very busy, healthy endpoint is now limited to 3 at a time per worker. Raise the cap if one big customer needs more.

@@ -26,6 +26,11 @@ const envSchema = z.object({
   // Delivery worker (week 2)
   /** How many deliveries the worker claims and sends at once. */
   WORKER_BATCH_SIZE: z.coerce.number().int().min(1).max(100).default(10),
+  /**
+   * Max deliveries being sent to ONE endpoint at the same time. Stops one slow endpoint from
+   * taking every slot and making everyone else wait (decision 19).
+   */
+  WORKER_MAX_IN_FLIGHT_PER_ENDPOINT: z.coerce.number().int().min(1).max(100).default(3),
   /** How long the worker waits before checking again when there is nothing to send. */
   WORKER_POLL_INTERVAL_MS: z.coerce.number().int().min(50).default(1000),
   /** How long we wait for a receiver to answer before giving up on that attempt. */

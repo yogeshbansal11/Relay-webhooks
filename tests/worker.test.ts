@@ -1,12 +1,13 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { pool } from '../src/db/pool';
 import { verifySignature } from '../src/lib/signature';
-import { runWorkerOnce, type WorkerOptions } from '../src/modules/deliveries/deliveries.worker';
+import { runWorkerOnce, startWorker, type WorkerOptions } from '../src/modules/deliveries/deliveries.worker';
 import { startFakeReceiver } from './fake-receiver';
 import { api, createEndpoint, resetDatabase } from './helpers';
 
 const options: WorkerOptions = {
   batchSize: 10,
+  maxInFlightPerEndpoint: 5,
   pollIntervalMs: 50,
   timeoutMs: 2_000,
   leaseMs: 60_000,
@@ -319,6 +320,57 @@ describe('Delivery worker', () => {
       expect(await runWorkerOnce(circuitOptions)).toBe(1);
       const res = await api.get(`/v1/endpoints/${endpoint.id}`).expect(200);
       expect(res.body).toMatchObject({ circuitState: 'closed', consecutiveFailures: 0, circuitOpenUntil: null });
+    });
+  });
+
+  describe('a slow receiver does not slow down the others', () => {
+    let slow: Awaited<ReturnType<typeof startFakeReceiver>>;
+
+    beforeAll(async () => {
+      slow = await startFakeReceiver();
+      slow.setBehaviour('hang'); // never answers, so every attempt waits for the full timeout
+    });
+
+    afterAll(async () => {
+      await slow.close();
+    });
+
+    it('never gives one endpoint more than maxInFlightPerEndpoint deliveries at once', async () => {
+      await createEndpoint({ url: receiver.url });
+      for (let i = 0; i < 5; i++) await api.post('/v1/events').send(orderCreated).expect(201);
+
+      // 5 deliveries are due, all for one endpoint, but only 2 may be in flight for it.
+      expect(await runWorkerOnce({ ...options, maxInFlightPerEndpoint: 2 })).toBe(2);
+    });
+
+    it('delivers to a fast endpoint quickly while a slow endpoint has a big backlog', async () => {
+      // 20 deliveries for the slow endpoint, queued FIRST, so they are the oldest.
+      await createEndpoint({ url: slow.url });
+      for (let i = 0; i < 20; i++) await api.post('/v1/events').send(orderCreated).expect(201);
+      // Then one delivery for a healthy endpoint.
+      await pool.query(`UPDATE endpoints SET is_active = false`); // the new event should only go to "fast"
+      await createEndpoint({ url: receiver.url });
+      await api.post('/v1/events').send(orderCreated).expect(201);
+      await pool.query(`UPDATE endpoints SET is_active = true`);
+
+      const worker = startWorker({ ...options, timeoutMs: 1_500, maxInFlightPerEndpoint: 2 });
+      const started = Date.now();
+      let waitedMs = Infinity;
+      try {
+        while (Date.now() - started < 10_000) {
+          if (receiver.received.length > 0) {
+            waitedMs = Date.now() - started;
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+      } finally {
+        await worker.stop();
+      }
+
+      // Before the fix, the fast delivery waited behind the slow ones (at least 2 x 1.5s timeouts).
+      expect(receiver.received).toHaveLength(1);
+      expect(waitedMs).toBeLessThan(1_000);
     });
   });
 

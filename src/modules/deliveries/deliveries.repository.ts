@@ -56,6 +56,10 @@ export interface ClaimedDelivery {
  *   - it is 'in_progress' but its lease ran out (the worker that claimed it probably crashed),
  * AND its endpoint is active and not paused by the circuit breaker.
  *
+ * Fairness (decision 19): each endpoint may have at most `maxPerEndpoint` deliveries being sent
+ * at once. Without this, one slow endpoint with a big backlog fills every slot and everyone else
+ * waits behind it. So for each endpoint we take only its oldest few, minus the ones already in flight.
+ *
  * FOR UPDATE SKIP LOCKED is what makes this safe with many workers: if another worker is
  * claiming a row at this moment, we skip it instead of waiting, so no row is claimed twice.
  */
@@ -63,16 +67,39 @@ export async function claimDueDeliveries(
   db: Queryable,
   limit: number,
   leaseMs: number,
+  maxPerEndpoint: number,
 ): Promise<ClaimedDelivery[]> {
   const { rows } = await db.query<ClaimedDelivery>(
-    `WITH due AS (
+    `WITH candidates AS (
+       -- For each endpoint that may receive right now: its oldest due deliveries,
+       -- but only as many as it has free slots.
+       SELECT due_for_endpoint.id
+       FROM endpoints ep
+       CROSS JOIN LATERAL (
+         SELECT count(*) AS n
+         FROM deliveries x
+         WHERE x.endpoint_id = ep.id AND x.status = 'in_progress' AND x.locked_until >= now()
+       ) in_flight
+       CROSS JOIN LATERAL (
+         SELECT d.id
+         FROM deliveries d
+         WHERE d.endpoint_id = ep.id
+           AND ((d.status IN ('pending', 'failed') AND d.next_attempt_at <= now())
+                OR (d.status = 'in_progress' AND d.locked_until < now()))
+         ORDER BY d.next_attempt_at
+         LIMIT greatest($3 - in_flight.n, 0)
+       ) due_for_endpoint
+       WHERE ep.is_active
+         AND (ep.circuit_open_until IS NULL OR ep.circuit_open_until <= now())
+     ),
+     due AS (
        SELECT d.id
        FROM deliveries d
-       JOIN endpoints ep ON ep.id = d.endpoint_id
-       WHERE ((d.status IN ('pending', 'failed') AND d.next_attempt_at <= now())
+       WHERE d.id IN (SELECT id FROM candidates)
+         -- Checked again here: after we lock a row, Postgres re-checks this WHERE on its newest
+         -- version, so a row another worker claimed a moment ago is dropped, not sent twice.
+         AND ((d.status IN ('pending', 'failed') AND d.next_attempt_at <= now())
               OR (d.status = 'in_progress' AND d.locked_until < now()))
-         AND ep.is_active
-         AND (ep.circuit_open_until IS NULL OR ep.circuit_open_until <= now())
        ORDER BY d.next_attempt_at
        LIMIT $1
        FOR UPDATE OF d SKIP LOCKED
@@ -99,7 +126,7 @@ export async function claimDueDeliveries(
      FROM claimed c
      JOIN events ev    ON ev.id = c.event_id
      JOIN endpoints ep ON ep.id = c.endpoint_id`,
-    [limit, leaseMs],
+    [limit, leaseMs, maxPerEndpoint],
   );
   return rows;
 }
