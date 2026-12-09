@@ -78,10 +78,13 @@ function EndpointState({ endpoint }: { endpoint: Endpoint }) {
 export function EndpointsView({
   client,
   endpoints,
+  demo,
   onChanged,
 }: {
   client: Client;
   endpoints: Endpoint[] | null;
+  /** Demo keys can't add endpoints (so nobody can use the demo to send webhooks to any URL). */
+  demo: boolean;
   onChanged: () => void;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
@@ -135,7 +138,20 @@ export function EndpointsView({
         )}
       </section>
       <section>
-        <AddEndpoint client={client} onAdded={onChanged} />
+        {demo ? (
+          <div className="card">
+            <h3>Demo endpoints</h3>
+            <p className="muted">
+              In the demo, events go only to these 3 receivers built into Relay. Adding your own URL is turned off,
+              so nobody can use a public demo to send requests to other websites.
+            </p>
+            <p className="muted">
+              Try pausing one: new events skip it. Resume it and its queued deliveries are sent.
+            </p>
+          </div>
+        ) : (
+          <AddEndpoint client={client} onAdded={onChanged} />
+        )}
       </section>
     </div>
   );

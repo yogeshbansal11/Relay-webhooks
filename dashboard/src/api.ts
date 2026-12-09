@@ -70,22 +70,46 @@ export class ApiError extends Error {
 }
 
 const STORAGE_KEY = 'relay.apiKey';
+const DEMO_STORAGE_KEY = 'relay.demo';
 
-export function loadApiKey(): string | null {
+export interface Session {
+  apiKey: string;
+  /** Logged in with "Try the demo" (a public demo key). */
+  demo: boolean;
+}
+
+export function loadSession(): Session | null {
   try {
-    return localStorage.getItem(STORAGE_KEY);
+    const apiKey = localStorage.getItem(STORAGE_KEY);
+    return apiKey ? { apiKey, demo: localStorage.getItem(DEMO_STORAGE_KEY) === '1' } : null;
   } catch {
     return null;
   }
 }
 
-export function saveApiKey(key: string | null): void {
+export function saveSession(session: Session | null): void {
   try {
-    if (key) localStorage.setItem(STORAGE_KEY, key);
-    else localStorage.removeItem(STORAGE_KEY);
+    if (session) {
+      localStorage.setItem(STORAGE_KEY, session.apiKey);
+      localStorage.setItem(DEMO_STORAGE_KEY, session.demo ? '1' : '0');
+    } else {
+      localStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(DEMO_STORAGE_KEY);
+    }
   } catch {
     // Private window etc.: the key just won't be remembered.
   }
+}
+
+/** "Try the demo": asks the server for a public demo key. No login needed. */
+export async function startDemoSession(): Promise<Session> {
+  const res = await fetch('/demo/session', { method: 'POST' });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => null)) as { error?: { code?: string; message?: string } } | null;
+    throw new ApiError(res.status, data?.error?.code ?? 'error', data?.error?.message ?? res.statusText);
+  }
+  const data = (await res.json()) as { apiKey: string };
+  return { apiKey: data.apiKey, demo: true };
 }
 
 async function request<T>(apiKey: string, method: string, path: string, body?: unknown): Promise<T> {

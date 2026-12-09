@@ -10,12 +10,15 @@ export interface ApiKeyRow {
   created_at: Date;
   last_used_at: Date | null;
   revoked_at: Date | null;
+  is_demo: boolean;
 }
 
 /** Who is calling. Attached to each authenticated request. */
 export interface ApiKeyIdentity {
   id: string;
   name: string;
+  /** A public demo key: sees only demo data and can't add endpoints (decision 20). */
+  isDemo: boolean;
 }
 
 /** "rk_" + 32 random bytes. That's 256 bits: impossible to guess. */
@@ -27,11 +30,15 @@ function generateKey(): string {
  * Creates a key and returns it in full. This is the ONLY time the full key exists anywhere:
  * we store just its hash, so we can check it later but never show it again.
  */
-export async function createApiKey(db: Queryable, name: string): Promise<{ key: string; row: ApiKeyRow }> {
+export async function createApiKey(
+  db: Queryable,
+  name: string,
+  options: { demo?: boolean } = {},
+): Promise<{ key: string; row: ApiKeyRow }> {
   const key = generateKey();
   const { rows } = await db.query<ApiKeyRow>(
-    `INSERT INTO api_keys (name, key_prefix, key_hash) VALUES ($1, $2, $3) RETURNING *`,
-    [name, key.slice(0, 10), sha256(key)],
+    `INSERT INTO api_keys (name, key_prefix, key_hash, is_demo) VALUES ($1, $2, $3, $4) RETURNING *`,
+    [name, key.slice(0, 10), sha256(key), options.demo ?? false],
   );
   return { key, row: rows[0]! };
 }
@@ -75,7 +82,7 @@ export async function authenticateApiKey(db: Queryable, key: string): Promise<Ap
   let identity = cached && cached.expiresAt > now ? cached.identity : null;
   if (!identity) {
     const { rows } = await db.query<ApiKeyIdentity>(
-      'SELECT id, name FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL',
+      'SELECT id, name, is_demo AS "isDemo" FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL',
       [keyHash],
     );
     if (!rows[0]) return null;

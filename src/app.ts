@@ -9,6 +9,7 @@ import { requireApiKey } from './middleware/auth';
 import { errorHandler, notFoundHandler } from './middleware/error-handler';
 import { rateLimit, type RateLimitOptions } from './middleware/rate-limit';
 import { deliveriesRouter } from './modules/deliveries/deliveries.routes';
+import { createDemoRouter, type DemoOptions } from './modules/demo/demo.routes';
 import { createEndpointsRouter } from './modules/endpoints/endpoints.routes';
 import { eventsRouter } from './modules/events/events.routes';
 import { statsRouter } from './modules/stats/stats.routes';
@@ -17,11 +18,19 @@ export interface AppOptions {
   rateLimit: RateLimitOptions;
   /** Allow webhook URLs on localhost / private networks. Only for tests and local experiments. */
   allowPrivateDestinations: boolean;
+  demo: DemoOptions;
 }
 
 const defaultOptions: AppOptions = {
   rateLimit: { perSecond: config.RATE_LIMIT_PER_SECOND, burst: config.RATE_LIMIT_BURST },
   allowPrivateDestinations: config.ALLOW_PRIVATE_DESTINATIONS,
+  demo: {
+    enabled: config.DEMO_ENABLED,
+    receiverBaseUrl:
+      config.DEMO_RECEIVER_BASE_URL ?? config.RENDER_EXTERNAL_URL ?? `http://localhost:${config.PORT}`,
+    // Each call creates an API key, so keep it modest: 1 per second on average, bursts of 10.
+    sessionRateLimit: { perSecond: 1, burst: 10 },
+  },
 };
 
 /**
@@ -34,6 +43,8 @@ export function createApp(overrides: Partial<AppOptions> = {}) {
 
   app.disable('x-powered-by');
   app.use(pinoHttp({ logger }));
+  // The public demo (decision 20). Before express.json(): its receivers need the raw body.
+  app.use('/demo', createDemoRouter(options.demo));
   app.use(express.json({ limit: '256kb' }));
 
   // Health check: is the API up, and can it reach the database? Public, no API key needed.

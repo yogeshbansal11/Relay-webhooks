@@ -12,6 +12,7 @@ export default defineConfig({
     proxy: {
       '/v1': 'http://localhost:3000',
       '/health': 'http://localhost:3000',
+      '/demo': 'http://localhost:3000',
     },
   },
 });

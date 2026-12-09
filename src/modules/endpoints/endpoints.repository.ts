@@ -11,6 +11,7 @@ export interface EndpointRow {
   is_active: boolean;
   consecutive_failures: number;
   circuit_open_until: Date | null;
+  is_demo: boolean;
   created_at: Date;
   updated_at: Date;
 }
@@ -47,30 +48,38 @@ export function toEndpointDto(row: EndpointRow): EndpointDto {
 
 // The repository is the ONLY place that writes SQL for endpoints.
 // Routes and services call these functions instead of talking to Postgres directly.
+//
+// `demo` (decision 20): demo keys only see demo endpoints and real keys only see real ones.
+// Every query filters on it, so the two sides can't see or change each other's endpoints.
 
 export async function insertEndpoint(
   db: Queryable,
   input: CreateEndpointInput,
   secret: string,
+  demo = false,
 ): Promise<EndpointRow> {
   const { rows } = await db.query<EndpointRow>(
-    `INSERT INTO endpoints (url, description, event_types, secret)
-     VALUES ($1, $2, $3, $4)
+    `INSERT INTO endpoints (url, description, event_types, secret, is_demo)
+     VALUES ($1, $2, $3, $4, $5)
      RETURNING *`,
-    [input.url, input.description ?? null, input.eventTypes, secret],
+    [input.url, input.description ?? null, input.eventTypes, secret, demo],
   );
   return rows[0]!;
 }
 
-export async function listEndpoints(db: Queryable): Promise<EndpointRow[]> {
+export async function listEndpoints(db: Queryable, demo: boolean): Promise<EndpointRow[]> {
   const { rows } = await db.query<EndpointRow>(
-    'SELECT * FROM endpoints ORDER BY created_at DESC',
+    'SELECT * FROM endpoints WHERE is_demo = $1 ORDER BY created_at DESC',
+    [demo],
   );
   return rows;
 }
 
-export async function findEndpointById(db: Queryable, id: string): Promise<EndpointRow | null> {
-  const { rows } = await db.query<EndpointRow>('SELECT * FROM endpoints WHERE id = $1', [id]);
+export async function findEndpointById(db: Queryable, id: string, demo: boolean): Promise<EndpointRow | null> {
+  const { rows } = await db.query<EndpointRow>('SELECT * FROM endpoints WHERE id = $1 AND is_demo = $2', [
+    id,
+    demo,
+  ]);
   return rows[0] ?? null;
 }
 
@@ -82,6 +91,7 @@ export async function setEndpointActive(
   db: Queryable,
   id: string,
   isActive: boolean,
+  demo: boolean,
 ): Promise<EndpointRow | null> {
   const { rows } = await db.query<EndpointRow>(
     `UPDATE endpoints
@@ -89,9 +99,9 @@ export async function setEndpointActive(
          consecutive_failures = CASE WHEN $2 THEN 0 ELSE consecutive_failures END,
          circuit_open_until = CASE WHEN $2 THEN NULL ELSE circuit_open_until END,
          updated_at = now()
-     WHERE id = $1
+     WHERE id = $1 AND is_demo = $3
      RETURNING *`,
-    [id, isActive],
+    [id, isActive, demo],
   );
   return rows[0] ?? null;
 }

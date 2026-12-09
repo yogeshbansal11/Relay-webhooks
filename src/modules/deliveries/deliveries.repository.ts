@@ -215,8 +215,16 @@ export async function recordAttempt(db: Queryable, input: RecordAttemptInput): P
   );
 }
 
-export async function findDeliveryById(db: Queryable, id: string): Promise<DeliveryRow | null> {
-  const { rows } = await db.query<DeliveryRow>('SELECT * FROM deliveries WHERE id = $1', [id]);
+// A delivery is demo or real depending on its endpoint (demo events only go to demo endpoints).
+// The functions below take `demo` and only touch deliveries on that side (decision 20).
+
+export async function findDeliveryById(db: Queryable, id: string, demo: boolean): Promise<DeliveryRow | null> {
+  const { rows } = await db.query<DeliveryRow>(
+    `SELECT d.* FROM deliveries d
+     JOIN endpoints ep ON ep.id = d.endpoint_id
+     WHERE d.id = $1 AND ep.is_demo = $2`,
+    [id, demo],
+  );
   return rows[0] ?? null;
 }
 
@@ -235,17 +243,20 @@ export interface DeliveryListFilter {
   status?: DeliveryStatus;
   endpointId?: string;
   limit: number;
+  demo: boolean;
 }
 
-/** Most recently changed deliveries first. Each filter is optional. */
+/** Most recently changed deliveries first. status and endpointId are optional. */
 export async function listDeliveries(db: Queryable, filter: DeliveryListFilter): Promise<DeliveryRow[]> {
   const { rows } = await db.query<DeliveryRow>(
-    `SELECT * FROM deliveries
-     WHERE ($1::text IS NULL OR status = $1)
-       AND ($2::uuid IS NULL OR endpoint_id = $2)
-     ORDER BY updated_at DESC
+    `SELECT d.* FROM deliveries d
+     JOIN endpoints ep ON ep.id = d.endpoint_id
+     WHERE ep.is_demo = $4
+       AND ($1::text IS NULL OR d.status = $1)
+       AND ($2::uuid IS NULL OR d.endpoint_id = $2)
+     ORDER BY d.updated_at DESC
      LIMIT $3`,
-    [filter.status ?? null, filter.endpointId ?? null, filter.limit],
+    [filter.status ?? null, filter.endpointId ?? null, filter.limit, filter.demo],
   );
   return rows;
 }
@@ -255,13 +266,17 @@ export async function listDeliveries(db: Queryable, filter: DeliveryListFilter):
  * with a fresh set of retries. Returns null if the delivery is not finished
  * (it's still waiting or being sent, so replaying would send it twice).
  */
-export async function replayDelivery(db: Queryable, id: string): Promise<DeliveryRow | null> {
+export async function replayDelivery(db: Queryable, id: string, demo: boolean): Promise<DeliveryRow | null> {
   const { rows } = await db.query<DeliveryRow>(
-    `UPDATE deliveries
+    `UPDATE deliveries d
      SET status = 'pending', next_attempt_at = now(), consecutive_failures = 0, updated_at = now()
-     WHERE id = $1 AND status IN ('succeeded', 'failed', 'dead')
-     RETURNING *`,
-    [id],
+     FROM endpoints ep
+     WHERE d.id = $1
+       AND ep.id = d.endpoint_id
+       AND ep.is_demo = $2
+       AND d.status IN ('succeeded', 'failed', 'dead')
+     RETURNING d.*`,
+    [id, demo],
   );
   return rows[0] ?? null;
 }

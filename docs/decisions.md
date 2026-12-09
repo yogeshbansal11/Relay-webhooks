@@ -241,3 +241,29 @@ Total: about 4 hours of trying. Everything is configurable (`DELIVERY_MAX_ATTEMP
 - The claim query is more complex (it looks at each active endpoint), so migration 005 adds two indexes for it.
 - The cap is per check, not a hard lock: two workers claiming at the same moment can each see free room, so one endpoint can briefly get up to (cap x number of workers).
 - A single very busy, healthy endpoint is now limited to 3 at a time per worker. Raise the cap if one big customer needs more.
+
+---
+
+## 20. A public demo that's safe to leave open
+
+**Problem:** Recruiters and visitors opening the live link saw a login box asking for an API key they didn't have, so they couldn't see anything.
+
+**Decision:** A **"Try the demo"** button (or a link ending in `/dashboard/?demo`) calls `POST /demo/session`, which hands out a fresh **demo API key**. Demo keys are limited:
+- **Separate data.** `api_keys`, `endpoints` and `events` have an `is_demo` flag. Every query filters on it, so demo keys see only demo data and real keys only real data. Even with a real id, a demo key gets 404.
+- **No custom URLs.** A demo key can't add endpoints. Otherwise anyone could use Relay to send requests to any website. Demo events go only to **3 receivers built into Relay** (`POST /demo/receiver/:mode`):
+  - `reliable` always answers 200.
+  - `flaky` fails about half the time, so you see retries.
+  - `down` always fails, so you see the circuit breaker and dead deliveries.
+
+  Like a careful real receiver, they first **check the HMAC signature** and reject anything Relay didn't sign.
+- **Limits.**
+  - Demo payloads are at most 2 KB.
+  - At most 300 demo events per hour, across all visitors.
+  - All demo keys share one rate-limit bucket, because anyone can get a new demo key.
+  - `/demo/session` itself is rate limited.
+- **Cleanup.** Demo events and keys older than 24 hours are deleted whenever a new demo session starts, so no scheduler is needed.
+
+**Cost:**
+- Demo visitors share one demo space and can see each other's demo events. That's fine for a demo, and per-visitor spaces would need real multi-tenancy.
+- The receivers are reached over the public internet (`RENDER_EXTERNAL_URL`), so the demo shows real HTTP deliveries, not a simulation.
+- Turn the demo off with `DEMO_ENABLED=false`.

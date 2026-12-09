@@ -25,7 +25,10 @@ export function rateLimit(options: RateLimitOptions): RequestHandler {
   const buckets = new Map<string, { tokens: number; updatedAt: number }>();
 
   return (_req, res, next) => {
-    const key = (res.locals.apiKey as ApiKeyIdentity | undefined)?.id ?? 'anonymous';
+    const identity = res.locals.apiKey as ApiKeyIdentity | undefined;
+    // All demo keys share ONE bucket: anyone can get a new demo key, so a per-key limit
+    // would be easy to get around. Requests without a key also share one bucket.
+    const key = identity ? (identity.isDemo ? 'demo' : identity.id) : 'anonymous';
     const now = Date.now();
 
     const bucket = buckets.get(key) ?? { tokens: options.burst, updatedAt: now };

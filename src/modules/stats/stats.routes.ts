@@ -1,23 +1,34 @@
 import { Router } from 'express';
 import { pool } from '../../db/pool';
+import { isDemoRequest } from '../../middleware/auth';
 
 export const statsRouter = Router();
 
-// GET /v1/stats  -> the numbers at the top of the dashboard
+// GET /v1/stats  -> the numbers at the top of the dashboard (demo keys only count demo data)
 statsRouter.get('/', async (_req, res) => {
+  const demo = isDemoRequest(res);
   // Three small queries run in parallel instead of one after the other.
   const [deliveries, events, endpoints] = await Promise.all([
     pool.query<{ status: string; count: number }>(
-      'SELECT status, count(*)::int AS count FROM deliveries GROUP BY status',
+      `SELECT d.status, count(*)::int AS count
+       FROM deliveries d
+       JOIN endpoints ep ON ep.id = d.endpoint_id
+       WHERE ep.is_demo = $1
+       GROUP BY d.status`,
+      [demo],
     ),
     pool.query<{ last_24h: number }>(
-      `SELECT count(*)::int AS last_24h FROM events WHERE created_at > now() - interval '24 hours'`,
+      `SELECT count(*)::int AS last_24h FROM events
+       WHERE is_demo = $1 AND created_at > now() - interval '24 hours'`,
+      [demo],
     ),
     pool.query<{ total: number; active: number; circuit_open: number }>(
       `SELECT count(*)::int AS total,
               count(*) FILTER (WHERE is_active)::int AS active,
               count(*) FILTER (WHERE circuit_open_until > now())::int AS circuit_open
-       FROM endpoints`,
+       FROM endpoints
+       WHERE is_demo = $1`,
+      [demo],
     ),
   ]);
 

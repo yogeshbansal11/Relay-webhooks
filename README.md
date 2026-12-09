@@ -1,5 +1,9 @@
 # Relay
 
+[![CI](https://github.com/yogeshbansal11/Relay-webhooks/actions/workflows/ci.yml/badge.svg)](https://github.com/yogeshbansal11/Relay-webhooks/actions/workflows/ci.yml)
+
+**Live demo:** [relay-nnwd.onrender.com/dashboard/?demo](https://relay-nnwd.onrender.com/dashboard/?demo). No sign-up: it opens a demo with 3 built-in receivers (one reliable, one flaky, one down), so you can watch retries, the circuit breaker and replay. Free hosting, so the first visit after a quiet spell takes ~1 minute to wake up.
+
 **Reliable webhook delivery as a service.** Your app sends Relay an event (`order.created`, `invoice.paid`, ...). Relay works out who is subscribed and delivers it to each subscriber's URL. Failed deliveries are retried, duplicates are prevented, and every attempt is logged.
 
 This is the problem Stripe, GitHub and Shopify each solve internally for their webhooks. Relay is a standalone, open implementation of it.
@@ -10,6 +14,7 @@ This is the problem Stripe, GitHub and Shopify each solve internally for their w
 - **Postgres as the queue:** `FOR UPDATE SKIP LOCKED` + leases, so many workers never double-send and a crashed worker loses nothing. Proven by tests.
 - **Idempotent ingest:** a unique index makes duplicate requests impossible, even 10 at once.
 - **Per-endpoint circuit breaker:** one broken receiver can't slow down the rest.
+- **Fair delivery:** each endpoint gets at most 3 deliveries in flight, and a free slot is refilled at once, so one slow receiver can't make everyone else wait (decision 19).
 - **Security:** HMAC-SHA256 signed webhooks, hashed API keys, token-bucket rate limiting, SSRF protection that also defeats DNS rebinding.
 - **React dashboard** with live delivery status, attempt history and replay.
 - **Measured:** a load test found the worker's bottleneck, and one fix gave **+62% throughput** ([results](bench/RESULTS.md)).

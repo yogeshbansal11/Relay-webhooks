@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { pool } from '../../db/pool';
 import { ConflictError, NotFoundError } from '../../lib/errors';
 import { parse, parseId } from '../../lib/validate';
+import { isDemoRequest } from '../../middleware/auth';
 import {
   DELIVERY_STATUSES,
   findDeliveryById,
@@ -51,14 +52,14 @@ const listQuerySchema = z.object({
 // GET /v1/deliveries?status=dead&endpointId=...&limit=50  -> most recently changed first
 deliveriesRouter.get('/', async (req, res) => {
   const filter = parse(listQuerySchema, req.query);
-  const rows = await listDeliveries(pool, filter);
+  const rows = await listDeliveries(pool, { ...filter, demo: isDemoRequest(res) });
   res.json({ data: rows.map(toDeliveryDto) });
 });
 
 // GET /v1/deliveries/:id  -> one delivery plus every HTTP attempt made for it
 deliveriesRouter.get('/:id', async (req, res) => {
   const id = parseId(req.params.id, 'Delivery');
-  const delivery = await findDeliveryById(pool, id);
+  const delivery = await findDeliveryById(pool, id, isDemoRequest(res));
   if (!delivery) throw new NotFoundError('Delivery');
 
   const attempts = await listAttemptsForDelivery(pool, id);
@@ -68,9 +69,10 @@ deliveriesRouter.get('/:id', async (req, res) => {
 // POST /v1/deliveries/:id/replay  -> send it again now, with a fresh set of retries
 deliveriesRouter.post('/:id/replay', async (req, res) => {
   const id = parseId(req.params.id, 'Delivery');
-  const replayed = await replayDelivery(pool, id);
+  const demo = isDemoRequest(res);
+  const replayed = await replayDelivery(pool, id, demo);
   if (!replayed) {
-    const existing = await findDeliveryById(pool, id);
+    const existing = await findDeliveryById(pool, id, demo);
     if (!existing) throw new NotFoundError('Delivery');
     throw new ConflictError(
       'delivery_not_finished',

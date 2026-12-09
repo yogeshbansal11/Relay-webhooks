@@ -1,7 +1,15 @@
-import type { RequestHandler } from 'express';
+import type { RequestHandler, Response } from 'express';
 import { pool } from '../db/pool';
 import { AppError } from '../lib/errors';
-import { authenticateApiKey } from '../modules/api-keys/api-keys.service';
+import { authenticateApiKey, type ApiKeyIdentity } from '../modules/api-keys/api-keys.service';
+
+/**
+ * true when the caller uses a public demo key (decision 20). Every query is scoped by this:
+ * demo keys see only demo data, real keys see only real data.
+ */
+export function isDemoRequest(res: Response): boolean {
+  return (res.locals.apiKey as ApiKeyIdentity | undefined)?.isDemo === true;
+}
 
 /**
  * Every /v1 request must carry an API key:

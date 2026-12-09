@@ -30,6 +30,8 @@ export interface IngestResult {
 export async function ingestEvent(
   input: CreateEventInput,
   idempotencyKey: string | undefined,
+  // Sent with a public demo key? Then it's a demo event, delivered only to demo endpoints (decision 20).
+  demo = false,
 ): Promise<IngestResult> {
   const payloadHash = sha256(canonicalJson({ eventType: input.eventType, payload: input.payload }));
 
@@ -39,15 +41,16 @@ export async function ingestEvent(
       payload: input.payload,
       idempotencyKey: idempotencyKey ?? null,
       payloadHash,
+      isDemo: demo,
     });
 
     if (inserted) {
-      const deliveryCount = await createDeliveriesForEvent(client, inserted.id, inserted.event_type);
+      const deliveryCount = await createDeliveriesForEvent(client, inserted.id, inserted.event_type, demo);
       return { event: inserted, replayed: false, deliveryCount };
     }
 
     // Nothing was inserted, so an event with this key already exists.
-    const existing = await findEventByIdempotencyKey(client, idempotencyKey!);
+    const existing = await findEventByIdempotencyKey(client, idempotencyKey!, demo);
     if (!existing) {
       // Should be impossible: the insert only skips when a committed row with this key exists.
       throw new Error('Idempotency conflict but no existing event was found');

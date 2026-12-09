@@ -61,6 +61,17 @@ const envSchema = z.object({
   RATE_LIMIT_PER_SECOND: z.coerce.number().positive().default(20),
   /** ...with short bursts of up to this many. */
   RATE_LIMIT_BURST: z.coerce.number().int().positive().default(100),
+
+  // Public demo (decision 20)
+  /** true = the dashboard shows "Try the demo" and /demo/session hands out demo keys. */
+  DEMO_ENABLED: z
+    .enum(['true', 'false'])
+    .default('true')
+    .transform((value) => value === 'true'),
+  /** This server's public address, for the built-in demo receivers. Falls back to RENDER_EXTERNAL_URL. */
+  DEMO_RECEIVER_BASE_URL: z.url().optional(),
+  /** Set automatically by Render to the service's public URL. */
+  RENDER_EXTERNAL_URL: z.url().optional(),
 });
 
 const parsed = envSchema.safeParse(process.env);
