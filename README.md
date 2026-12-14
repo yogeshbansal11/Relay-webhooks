@@ -18,7 +18,7 @@ This is the problem Stripe, GitHub and Shopify each solve internally for their w
 - **Security:** HMAC-SHA256 signed webhooks, hashed API keys, token-bucket rate limiting, SSRF protection that also defeats DNS rebinding.
 - **React dashboard** with live delivery status, attempt history and replay.
 - **Measured:** a load test found the worker's bottleneck, and one fix gave **+62% throughput** ([results](bench/RESULTS.md)).
-- **86 automated tests** against a real Postgres, run by GitHub Actions on every push, plus a Docker image.
+- **96 automated tests** against a real Postgres, run by GitHub Actions on every push, plus a Docker image.
 
 Every design choice and its trade-off is written up in [docs/decisions.md](docs/decisions.md).
 
